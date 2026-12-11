@@ -1,0 +1,1958 @@
+diff --git a/arena/src/core.js b/arena/src/core.js
+--- a/arena/src/core.js
++++ b/arena/src/core.js
+@@ -5,14 +5,30 @@
+   const HEIGHT = 540;
+   const STEP = 1000 / 60;
+   const FLOOR = { x: 42, y: 112, width: 876, height: 370 };
+-  const SPAWN = { player: [338, 307], dummy: [445, 286], runner: [700, 316] };
++  const SPAWN = { player: [338, 307] };
++  const WEAPONS = [
++    { id: 'sword', name: 'Меч', damage: [10, 12, 18, 22], info: 'Комбо 10 / 12 / 18 · тяжёлый 22' },
++    { id: 'hammer', name: 'Молот', price: 150, damage: [26], info: '26 · замах 220 мс · пробивает блок' },
++    { id: 'bow', name: 'Лук', price: 150, damage: [14], info: '14 · 520 px/с · тяжёлый пробивает блок' }
++  ];
++  const MOD = { blood: 1, chain: 2, vampire: 4, fire: 8, reflect: 16, momentum: 32, fragile: 64, greed: 128 };
++  const MUTATIONS = [
++    { id: 'blood', name: 'Кровь', info: '5 попаданий по цели → взрыв 40' },
++    { id: 'chain', name: 'Цепь', info: 'Каждый 3-й удар → 60% урона по двум целям. С Кровью накладывает стаки.' },
++    { id: 'vampire', name: 'Вампиризм', info: '5% нанесённого урона в HP · −20% макс. HP' },
++    { id: 'fire', name: 'Огонь', info: 'Рывок поджигает: 8/с на 2 с. С Разгоном убийство огнём даёт двойной разгон.' },
++    { id: 'reflect', name: 'Отражение', info: 'Рывок возвращает снаряд с уроном ×1,5 и пробивает щит.' },
++    { id: 'momentum', name: 'Разгон', info: '+2% скорости за убийство до +30%. Урон сбрасывает разгон.' },
++    { id: 'fragile', name: 'Хрупкость', price: 120, info: '+40% к урону · +25% к получаемому урону' },
++    { id: 'greed', name: 'Жадность', price: 120, info: '+0,25% урона за эссенцию этого забега, до +25%' }
++  ];
++  const ARENAS = [{ id: 'grove', name: 'Зелёная арена' }, { id: 'ash', name: 'Пепельная арена', price: 400 }];
+   const clamp = (n, min = 0, max = 1) => Math.max(min, Math.min(max, n));
+   const cubic = t => 1 - (1 - clamp(t)) ** 3;
+   const back = t => 1 + 2.70158 * (clamp(t) - 1) ** 3 + 1.70158 * (clamp(t) - 1) ** 2;
+   const mix = (a, b, t) => a + (b - a) * t;
+   const rad = deg => deg * Math.PI / 180;
+   const angleDelta = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
+-  const unit = angle => ({ x: Math.cos(angle), y: Math.sin(angle) });
+   const $ = id => document.getElementById(id);
+   const setText = (element, value) => {
+     const text = String(value);
+@@ -50,6 +66,24 @@
+       Math.abs(angleDelta(Math.atan2(dy, dx), aim)) <= halfAngle + Math.asin(target.radius / distance));
+   }
+ 
+-  return { WIDTH, HEIGHT, STEP, FLOOR, SPAWN, clamp, cubic, back, mix, rad, angleDelta, unit, $, setText, format,
+-    mulberry32, seedValue, seedCode, inArc };
++  function segmentHit(x, y, ex, ey, cx, cy, radius) {
++    const fx = x - cx, fy = y - cy;
++    const dx = ex - x, dy = ey - y;
++    const c = fx * fx + fy * fy - radius * radius;
++    if (c <= 0) return 0;
++    const a = dx * dx + dy * dy;
++    const b = fx * dx + fy * dy;
++    const d = b * b - a * c;
++    if (!a || b >= 0 || d < 0) return Infinity;
++    const t = (-b - Math.sqrt(d)) / a;
++    return t <= 1 ? t : Infinity;
++  }
++
++  function clock(ms) {
++    const s = Math.floor(ms / 1000);
++    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
++  }
++
++  return { WIDTH, HEIGHT, STEP, FLOOR, SPAWN, clamp, cubic, back, mix, rad, angleDelta, $, setText, format,
++    mulberry32, seedValue, seedCode, inArc, segmentHit, clock, WEAPONS, MUTATIONS, MOD, ARENAS };
+ })();
+diff --git a/arena/src/enemies.js b/arena/src/enemies.js
+--- a/arena/src/enemies.js
++++ b/arena/src/enemies.js
+@@ -1,174 +1,238 @@
+ 'use strict';
+ 
+ (() => {
+-  const { clamp, cubic, unit, FLOOR } = ArenaLab;
++  const { clamp, cubic, angleDelta, segmentHit, FLOOR } = ArenaLab;
++  const ENEMY_LIMIT = 120;
+   const CHARGE = { windup: 300, duration: 270, speed: 910, recovery: 600, reach: 270 };
+-  const COLORS = { dummy: 0xffc087, runner: 0xff937e };
+-  const STATES = { idle: 'НАБЛЮДАЕТ', tell: 'ЗАМАХ', charge: 'АТАКУЕТ', open: 'УЯЗВИМ', dead: 'ВЫВЕДЕН' };
++  const ENEMIES = {
++    crawler: { hp: 32, damage: 18, radius: 17, color: 0xff937e, name: 'Рывок ползуна' },
++    shooter: { hp: 24, damage: 8, radius: 16, color: 0xffdb85, name: 'Стрела стрелка' },
++    shield: { hp: 60, damage: 14, radius: 21, color: 0x8fd8ef, name: 'Удар щитоносца' },
++    boss: { hp: 900, damage: 24, radius: 32, color: 0xfca2f6, name: 'Рывок босса' }
++  };
+ 
+-  class Target {
+-    constructor(scene, kind, spawn) {
++  class Enemy {
++    constructor(scene) {
+       this.scene = scene;
+-      this.kind = kind;
+-      this.spawn = spawn;
+-      this.runner = kind === 'runner';
+-      this.radius = this.runner ? 17 : 18;
+-      const [x, y] = spawn;
+-      const r = this.radius;
+-      const factory = scene.physics.add;
+-      this.body = this.runner ? factory.body(x - r, y - r, 2 * r, 2 * r).setCircle(r).setCollideWorldBounds(true) :
+-        factory.staticBody(x - r, y - r, 2 * r, 2 * r).setCircle(r);
+-      this.shadow = scene.add.image(0, 0, 'shadow').setDepth(2);
+-      this.sprite = scene.add.image(0, 0, kind).setDepth(8);
+-      this.label = scene.add.text(0, 0, this.runner ? '03  РЫВУН' : '02  МАНЕКЕН', {
+-        fontFamily: 'Consolas, monospace', fontSize: '13px', fontStyle: 'bold', color: this.runner ? '#ffa592' : '#ffd1a0',
+-        resolution: 2
+-      }).setOrigin(.5, 0).setDepth(14);
++      this.body = scene.physics.add.body(0, 0, 34, 34).setCircle(17).setCollideWorldBounds(true);
++      scene.physics.world.disableBody(this.body);
++      this.shadow = scene.add.image(0, 0, 'shadow').setDepth(2).setVisible(false);
++      this.sprite = scene.add.image(0, 0, 'runner').setDepth(8).setVisible(false);
+     }
+ 
+     get x() { return this.body.center.x; }
+     get y() { return this.body.center.y; }
+-    get dead() { return this.hp <= 0; }
++    get dead() { return this.hp <= 0 || this.phase === 'spawn'; }
+ 
+-    reset(preserveTotal = false) {
+-      this.hp = 100;
+-      this.body.enable = true;
+-      if (!preserveTotal) this.total = 0;
+-      this.flashUntil = this.recoilAt = 0;
+-      this.push = null;
+-      this.angle = 0;
+-      this.spent = false;
+-      if (this.runner) {
+-        this.body.reset(this.spawn[0] - this.radius, this.spawn[1] - this.radius);
+-        this.state('idle', 620 + this.scene.random() * 340);
+-      }
++    spawn(kind, elite, x, y, slot) {
++      const stats = ENEMIES[kind];
++      this.kind = kind;
++      this.elite = elite;
++      this.radius = stats.radius;
++      this.color = elite ? 0xffb6f0 : stats.color;
++      this.maxHp = this.hp = stats.hp * (elite ? 1.8 : 1);
++      this.damage = stats.damage * (elite ? 1.3 : 1);
++      this.source = elite ? `Элита: ${stats.name.toLowerCase()}` : stats.name;
++      this.angle = this.facing = Math.atan2(this.scene.player.y - y, this.scene.player.x - x);
++      this.flashUntil = this.recoilAt = this.pushAt = this.blood = this.burnAt = this.burnUntil = this.lastDash = 0;
++      this.bossPhase = 1;
++      this.moveIndex = 0;
++      this.delay = 220 + slot * 97 % 400;
++      this.body.setCircle(this.radius).reset(x - this.radius, y - this.radius);
++      this.state('spawn', 400);
+     }
+ 
++    release() {
++      if (this.body.enable) this.scene.physics.world.disableBody(this.body);
++      this.body.stop();
++      this.shadow.setVisible(false);
++      this.sprite.setVisible(false);
++    }
++
+     state(phase, duration) {
+       this.phase = phase;
+       this.started = this.scene.now;
+       this.ends = this.started + duration;
+     }
+ 
++    tell(duration, move) {
++      this.angle = this.facing;
++      this.move = move;
++      this.state('tell', duration);
++    }
++
++    launch() {
++      const { scene, move, angle, kind } = this;
++      if (move === 'charge') {
++        this.spent = false;
++        this.state('charge', kind === 'boss' ? 350 : CHARGE.duration);
++        return;
++      }
++      if (move === 'shoot') scene.fire(this.x, this.y, angle, 260, this.damage, false, false, this.source);
++      if (move === 'fan') {
++        const range = this.bossPhase === 3 ? 3 : 2;
++        for (let i = -range; i <= range; i++) scene.fire(this.x, this.y, angle + i * .24, 260, 12, false, false, 'Веер босса');
++      }
++      if (move === 'summon') scene.summon();
++      if (move === 'bash') {
++        const player = scene.player;
++        const dx = player.x - this.x, dy = player.y - this.y;
++        if (dx * dx + dy * dy <= 65 ** 2 && Math.abs(angleDelta(Math.atan2(dy, dx), angle)) <= 1) {
++          player.hurt(this.damage, angle, this.source);
++        }
++      }
++      this.state('open', kind === 'boss' ? 790 : move === 'shoot' ? 950 : 690);
++    }
++
+     prepare(dt) {
+-      const now = this.scene.now;
+-      if (this.dead) {
+-        if (now < this.respawnAt) return;
+-        this.reset(true);
++      const { scene, body, kind } = this;
++      const { now, player } = scene;
++      if (this.hp <= 0) return;
++      if (this.phase === 'spawn') {
++        if (now < this.ends - 1e-6) return;
++        scene.physics.world.add(body);
++        this.state('idle', this.delay);
+       }
+-      if (!this.runner) return;
+-      const player = this.scene.player;
++      this.prevX = this.x;
++      this.prevY = this.y;
++      if (this.burnAt && now >= this.burnAt - 1e-6) {
++        this.burnAt += 250;
++        if (this.burnAt > this.burnUntil + 1e-6) this.burnAt = 0;
++        scene.deal(this, 2 * scene.damageScale, 0, 0, true, false, true);
++        if (this.dead) return;
++      }
++
++      const dx = player.x - this.x, dy = player.y - this.y;
++      const dist = Math.hypot(dx, dy);
++      if (this.phase === 'idle' || this.phase === 'open') this.facing = Math.atan2(dy, dx);
+       if (now >= this.ends - 1e-6) {
+-        if (this.phase === 'idle' && !player.dead && Math.hypot(player.x - this.x, player.y - this.y) <= CHARGE.reach) {
+-          this.angle = Math.atan2(player.y - this.y, player.x - this.x);
+-          this.state('tell', CHARGE.windup);
+-        } else if (this.phase === 'tell') {
+-          this.spent = false;
+-          this.state('charge', CHARGE.duration);
+-        } else if (this.phase === 'charge') this.state('open', CHARGE.recovery);
+-        else if (this.phase === 'open') this.state('idle', 380 + this.scene.random() * 420);
++        if (this.phase === 'tell') this.launch();
++        else if (this.phase === 'charge') this.state('open', kind === 'boss' ? 790 : CHARGE.recovery);
++        else if (this.phase === 'open') this.state('idle', 280);
++        else if (kind === 'crawler' && dist <= CHARGE.reach) this.tell(CHARGE.windup, 'charge');
++        else if (kind === 'shooter' && dist <= 268) this.tell(500, 'shoot');
++        else if (kind === 'shield' && dist <= 60) this.tell(360, 'bash');
++        else if (kind === 'boss') {
++          const phase = this.hp <= this.maxHp * .33 ? 3 : this.hp <= this.maxHp * .66 ? 2 : 1;
++          if (phase !== this.bossPhase) { this.bossPhase = phase; this.moveIndex = phase - 1; }
++          const move = this.moveIndex % phase;
++          if (move !== 0 || dist <= 348) {
++            this.moveIndex++;
++            this.tell(600, move === 0 ? 'charge' : move === 1 ? 'fan' : 'summon');
++          }
++        }
+       }
+-      if (this.push) {
+-        const { angle, start } = this.push;
+-        const age = now - start - 10;
+-        const distance = this.scene.tuning.knockback * (cubic(age / 50) - cubic((age - dt) / 50));
+-        const v = unit(angle);
+-        this.body.setVelocity(v.x * distance * 1000 / dt, v.y * distance * 1000 / dt);
+-        if (age >= 50) this.push = null;
++
++      if (this.pushAt) {
++        const age = now - this.pushAt;
++        const speed = this.pushDistance * (cubic(age / 100) - cubic((age - dt) / 100)) * 1000 / dt;
++        body.setVelocity(this.pushX * speed, this.pushY * speed);
++        if (age >= 100 - 1e-6) this.pushAt = 0;
+       } else if (this.phase === 'charge') {
+-        const v = unit(this.angle);
+-        const speed = CHARGE.speed * Math.min(1, (this.ends - now) / dt);
+-        this.body.setVelocity(v.x * speed, v.y * speed);
+-      } else this.body.stop();
++        const speed = (kind === 'boss' ? 760 : CHARGE.speed) * clamp((this.ends - now) / dt);
++        body.setVelocity(Math.cos(this.angle) * speed, Math.sin(this.angle) * speed);
++      } else if (this.phase === 'tell' || this.phase === 'open' && kind !== 'shooter') body.stop();
++      else {
++        const speed = kind === 'shooter' ? (dist > 235 ? 135 : dist < 205 ? -135 : 0) :
++          dist > this.radius + player.radius + 6 ? (kind === 'crawler' ? 135 : 105) : 0;
++        let vx = dx * speed / (dist || 1), vy = dy * speed / (dist || 1);
++        for (const other of scene.targets) {
++          if (other === this || other.dead) continue;
++          const x = this.x - other.x, y = this.y - other.y;
++          const gap = this.radius + other.radius + 7;
++          if (Math.abs(x) >= gap || Math.abs(y) >= gap) continue;
++          const d = Math.hypot(x, y);
++          if (d < gap) {
++            vx += d ? x / d * (gap - d) * 6 : this.facing >= 0 ? 90 : -90;
++            vy += d ? y / d * (gap - d) * 6 : 0;
++          }
++        }
++        body.setVelocity(clamp(vx, -220, 220), clamp(vy, -220, 220));
++      }
+     }
+ 
+-    touchPlayer() {
+-      if (this.phase !== 'charge' || this.spent || this.scene.player.dead) return;
+-      this.spent = true;
+-      this.scene.player.hurt(18, this.angle);
++    touchPlayer(px, py) {
++      if (this.dead || this.phase !== 'charge' || this.spent) return;
++      const { player } = this.scene;
++      if (segmentHit(this.prevX - px, this.prevY - py, this.x - player.x, this.y - player.y, 0, 0,
++        this.radius + player.radius) !== Infinity) {
++        this.spent = true;
++        player.hurt(this.damage, this.angle, this.source);
++      }
+     }
+ 
+     hurt(damage, angle, push, pierce) {
+-      if (this.runner && !pierce && (this.phase === 'tell' || this.phase === 'charge')) return { actor: this, blocked: true };
+-      this.hp = Math.max(0, Number((this.hp - damage).toFixed(1)));
+-      this.total = Number((this.total + damage).toFixed(1));
++      this.blocked = this.kind === 'shield' && !pierce && Math.cos(angle + Math.PI - this.facing) >= 0;
++      if (this.blocked) damage *= .1;
++      this.hp = Math.max(0, this.hp - damage);
+       this.recoilAt = this.scene.now + 10;
+       this.recoilSide = Math.sign(Math.cos(angle));
+-      if (this.dead) {
+-        this.body.enable = false;
++      if (!this.hp) {
++        this.scene.physics.world.disableBody(this.body);
+         this.state('dead', 0);
+-        this.respawnAt = this.scene.now + (this.runner ? 1320 : 950);
+-      } else if (this.runner && push) {
+-        this.push = { angle, start: this.scene.now };
+-        if (this.phase !== 'open') this.state('open', CHARGE.recovery);
++      } else if (push) {
++        this.pushAt = this.scene.now;
++        this.pushDistance = push;
++        this.pushX = Math.cos(angle);
++        this.pushY = Math.sin(angle);
++        if (this.kind !== 'boss' && !this.blocked) this.state('open', CHARGE.recovery);
+       }
+-      return { actor: this, damage, dead: this.dead };
++      return damage;
+     }
+ 
+-    telegraph(g, time) {
+-      const v = unit(this.angle);
+-      const x = this.x;
+-      const y = this.y;
+-      const side = { x: -v.y, y: v.x };
+-      const limit = (p, u, low, high) => u > 0 ? (high - p) / u : u < 0 ? (low - p) / u : Infinity;
+-      const end = Math.min(CHARGE.duration * CHARGE.speed / 1000,
+-        limit(x, v.x, FLOOR.x + this.radius, FLOOR.x + FLOOR.width - this.radius),
+-        limit(y, v.y, FLOOR.y + this.radius, FLOOR.y + FLOOR.height - this.radius));
+-      const pulse = .62 + .38 * Math.sin(time * 21);
+-      const color = 0xff9879;
+-      g.lineStyle(34, color, .07 + .1 * time).lineBetween(x, y, x + v.x * end, y + v.y * end);
+-      g.lineStyle(1, color, .4 + .45 * pulse);
+-      for (let offset = 26; offset < end - 10; offset += 17) {
+-        const tx = x + v.x * offset;
+-        const ty = y + v.y * offset;
+-        g.lineBetween(tx + side.x * 7, ty + side.y * 7, tx + v.x * 7, ty + v.y * 7);
+-        g.lineBetween(tx - side.x * 7, ty - side.y * 7, tx + v.x * 7, ty + v.y * 7);
++    telegraph(g, t) {
++      const { x, y, angle, move, color } = this;
++      const pulse = .62 + .38 * Math.sin(t * 21);
++      const boss = this.kind === 'boss';
++      g.lineStyle(2, color, pulse).strokeCircle(x, y, this.radius + 8 + 9 * cubic(t));
++      if (move === 'summon') {
++        g.strokeCircle(x, y, 50 + 22 * t);
++        return;
+       }
+-      g.lineStyle(2, color, pulse).strokeCircle(x, y, 25 + 9 * cubic(time));
++      const reach = move === 'charge' ? (boss ? 266 : 246) : move === 'bash' ? 65 : 215;
++      const vX = Math.cos(angle), vY = Math.sin(angle);
++      const endX = clamp(x + vX * reach, FLOOR.x, FLOOR.x + FLOOR.width);
++      const endY = clamp(y + vY * reach, FLOOR.y, FLOOR.y + FLOOR.height);
++      g.lineStyle(move === 'charge' ? this.radius * 2 : 8, color, .07 + .12 * t).lineBetween(x, y, endX, endY);
++      g.lineStyle(2, color, .35 + .45 * pulse).lineBetween(x, y, endX, endY);
++      if (move === 'fan') for (let i = -this.bossPhase; i <= this.bossPhase; i++) if (i) {
++        const a = angle + i * .24;
++        g.lineBetween(x, y, x + Math.cos(a) * 145, y + Math.sin(a) * 145);
++      }
+     }
+ 
+     render(g) {
++      const { x, y, radius, color, kind } = this;
++      const now = this.scene.now;
++      if (this.phase === 'spawn') {
++        const t = clamp(1 - (this.ends - now) / 400);
++        g.fillStyle(color, .1 + .19 * t).fillCircle(x, y, radius + 6);
++        g.lineStyle(2, color, .9).strokeCircle(x, y, radius + 12 - 8 * t);
++        return;
++      }
+       const flash = this.scene.feel.now < this.flashUntil;
+-      const visible = !this.dead || flash;
+-      const x = this.x;
+-      const y = this.y;
+-      this.shadow.setVisible(!this.dead).setPosition(x, y + 8);
+-      this.sprite.setVisible(visible);
+-      this.label.setVisible(!this.dead).setPosition(x, y + 34);
+-      if (!visible) return;
+-      let sx = 1;
+-      let sy = 1;
+-      let angle = 0;
+-      let hot = false;
+-      if (this.runner) {
+-        if (this.phase === 'tell') {
+-          const t = clamp((this.scene.now - this.started) / CHARGE.windup);
+-          this.telegraph(g, t);
+-          sx = 1 + .17 * cubic(t);
+-          sy = 1 - .25 * cubic(t);
+-          hot = Math.sin(21 * t) > -.27 || t > .85;
+-        } else if (this.phase === 'charge') {
+-          const v = unit(this.angle);
+-          g.lineStyle(3, 0xffa17c, .7).lineBetween(x - v.x * 23, y - v.y * 23, x - v.x * 65, y - v.y * 65);
+-          angle = v.x * 19;
+-          sx = 1.15;
+-          sy = .88;
+-          hot = true;
+-        } else if (this.phase === 'open') {
+-          const t = (this.scene.now - this.started) / CHARGE.recovery;
+-          angle = -6 * (1 - cubic(t));
+-          g.lineStyle(1, 0xffcd8d, .58 * (1 - cubic(t))).strokeEllipse(x, y + 5, 53, 29);
+-        }
++      const alive = this.hp > 0;
++      this.shadow.setVisible(alive).setPosition(x, y + 8).setScale(radius / 17);
++      this.sprite.setVisible(alive || flash);
++      if (!alive && !flash) return;
++      const telling = this.phase === 'tell', charging = this.phase === 'charge';
++      if (telling) this.telegraph(g, clamp((now - this.started) / (this.ends - this.started)));
++      if (this.elite) g.lineStyle(2, color, .53 + Math.sin(now / 150) * .22).strokeEllipse(x, y + 6, 75, 46);
++      if (kind === 'shield' && alive) {
++        g.lineStyle(5, color, .85).beginPath().arc(x, y, radius + 7, this.facing - 1.57, this.facing + 1.57).strokePath();
+       }
+-      const recoil = this.scene.now - this.recoilAt;
+-      if (this.recoilAt && recoil >= 0) angle += 9 * this.recoilSide * (1 - cubic(recoil / 105));
+-      this.sprite.setTexture(flash ? `${this.kind}-white` : hot ? 'runner-hot' : this.kind)
+-        .setPosition(x, y - 12 + (1 - sy) * 13).setScale(sx, sy).setAngle(angle);
+-      if (this.dead) return;
+-      g.fillStyle(0x151f17, .94).fillRoundedRect(x - 29, y + 24, 58, 6, 2);
+-      g.fillStyle(COLORS[this.kind], .94).fillRoundedRect(x - 27, y + 26, 54 * this.hp / 100, 2, 1);
++      if (kind === 'shooter' && alive) g.lineStyle(2, color, .85).strokeCircle(x, y, 20);
++      if (this.burnAt && alive) g.lineStyle(2, 0xff9e49, .9).strokeCircle(x, y + 4, radius + 3);
++      const tilt = charging ? Math.cos(this.angle) * 19 : 0;
++      const recoil = now >= this.recoilAt && this.recoilAt ? 9 * this.recoilSide * (1 - cubic((now - this.recoilAt) / 105)) : 0;
++      this.sprite.setTexture(flash ? 'runner-white' : telling || charging ? 'runner-hot' : 'runner')
++        .setPosition(x, y - radius * .7).setScale(radius / 17).setAngle(tilt + recoil);
++      if (!alive) return;
++      const bar = radius * 3.2;
++      g.fillStyle(0x151f17, .95).fillRect(x - bar / 2, y + radius + 7, bar, 5);
++      g.fillStyle(color, .95).fillRect(x - bar / 2 + 1, y + radius + 8, (bar - 2) * this.hp / this.maxHp, 3);
+     }
+   }
+ 
+-  Object.assign(ArenaLab, { Target, STATES });
++  Object.assign(ArenaLab, { Enemy, ENEMIES, ENEMY_LIMIT });
+ })();
+diff --git a/arena/src/player.js b/arena/src/player.js
+--- a/arena/src/player.js
++++ b/arena/src/player.js
+@@ -1,10 +1,9 @@
+ 'use strict';
+ 
+ (() => {
+-  const { SPAWN, clamp, cubic, mix, rad, unit, angleDelta, inArc, $ } = ArenaLab;
++  const { SPAWN, WEAPONS, MOD, clamp, cubic, mix, rad, angleDelta, inArc, $ } = ArenaLab;
+   const MOVE = { speed: 260, accel: 1800, friction: 1400 };
+   const DASH = { duration: 180, cooldown: 700 };
+-  const LIGHT_DAMAGE = [12, 14, 20];
+   const BUFFER = 120;
+   const COMBO_WINDOW = 180;
+ 
+@@ -19,6 +18,10 @@
+       this.move = new Phaser.Math.Vector2();
+       this.velocity = new Phaser.Math.Vector2();
+       this.queue = [];
++      this.attackState = {};
++      this.dashState = { v: new Phaser.Math.Vector2() };
++      this.injury = { actor: this, damage: 0, dead: false };
++      this.injuryHits = [this.injury];
+       this.reset();
+     }
+ 
+@@ -32,8 +35,10 @@
+       return this.scene.now <= this.comboUntil ? this.lastCombo : 0;
+     }
+ 
+-    reset() {
+-      this.hp = 100;
++    reset(weapon = WEAPONS[0]) {
++      this.weapon = weapon;
++      this.hp = this.maxHp = 100;
++      this.skillReadyAt = this.dashId = 0;
+       this.attack = this.dash = null;
+       this.queue.length = 0;
+       this.move.reset();
+@@ -58,8 +63,9 @@
+     assisted(aim) {
+       let best = aim;
+       let error = rad(20) + 1e-6;
++      const range = this.weapon === WEAPONS[2] ? 480 : 168;
+       for (const enemy of this.scene.targets) {
+-        if (enemy.dead || Math.hypot(enemy.x - this.x, enemy.y - this.y) > 168) continue;
++        if (enemy.dead || Math.hypot(enemy.x - this.x, enemy.y - this.y) > range) continue;
+         const angle = Math.atan2(enemy.y - this.y, enemy.x - this.x);
+         const gap = Math.abs(angleDelta(angle, aim));
+         if (gap < error) { error = gap; best = angle; }
+@@ -67,12 +73,16 @@
+       return best;
+     }
+ 
+-    strike(aim, heavy = false, assist = false) {
++    strike(aim, heavy = false, assist = false, input = {}) {
+       if (this.dead) return null;
+-      const input = { aim, heavy, assist, expires: this.scene.now + BUFFER };
++      heavy ||= this.weapon === WEAPONS[1];
++      input.aim = aim;
++      input.heavy = heavy;
++      input.assist = assist;
++      input.expires = this.scene.now + BUFFER;
+       if (!this.attack && !this.dash) this.startStrike(input);
+       else {
+-        const slots = this.attack?.combo === 1 && !heavy && !this.queue.some(item => item.heavy) ? 2 : 1;
++        const slots = this.attack?.combo === 1 && !heavy && !this.queue[0]?.heavy ? 2 : 1;
+         if (this.queue.length >= slots) return null;
+         this.queue.push(input);
+         if (this.attack?.contacted) this.reserveChain();
+@@ -82,20 +92,33 @@
+ 
+     reserveChain() {
+       // At contact, taps still in the buffer reserve their place in this combo.
+-      this.queue = this.queue.filter(input => input.expires >= this.scene.now - 1e-6);
+-      for (const input of this.queue) input.expires = Infinity;
++      let length = 0;
++      for (const input of this.queue) if (input.expires >= this.scene.now - 1e-6) {
++        input.expires = Infinity;
++        this.queue[length++] = input;
++      }
++      this.queue.length = length;
+     }
+ 
+     startStrike(input) {
+       const { heavy, assist, aim } = input;
+       const combo = !heavy && this.scene.now <= this.comboUntil ? this.lastCombo % 3 + 1 : heavy ? 0 : 1;
+       const wind = heavy ? 220 : 16;
+-      this.attack = {
+-        input, combo, heavy, wind, contact: wind + 64, finish: wind + 184, age: 0, contacted: false,
+-        aim: assist ? this.assisted(aim) : aim, side: combo === 2 ? -1 : 1,
+-        reach: heavy ? 116 : combo === 3 ? 102 : 92,
+-        half: rad(heavy ? 57 : combo === 3 ? 51 : 42), lunge: heavy ? 38 : combo === 3 ? 33 : 25
+-      };
++      const a = this.attack = this.attackState;
++      a.input = input;
++      a.combo = combo;
++      a.heavy = heavy;
++      a.wind = wind;
++      a.contact = wind + 64;
++      a.finish = wind + 184;
++      a.age = a.nextAge = 0;
++      a.contacted = false;
++      a.aim = assist ? this.assisted(aim) : aim;
++      a.side = combo === 2 ? -1 : 1;
++      a.reach = heavy ? 116 : combo === 3 ? 102 : 92;
++      a.half = rad(heavy ? 57 : combo === 3 ? 51 : 42);
++      a.ranged = this.weapon === WEAPONS[2];
++      a.lunge = a.ranged ? 0 : heavy ? 38 : combo === 3 ? 33 : 25;
+       this.scene.feel.audio.swing(heavy);
+     }
+ 
+@@ -108,7 +131,12 @@
+     dodge() {
+       if (this.dead || this.charge < 1) return;
+       const aim = this.move.lengthSq() > .03 ? this.move.angle() : this.aim();
+-      this.dash = { start: this.scene.now, age: 0, aim, v: unit(aim) };
++      const dash = this.dash = this.dashState;
++      dash.start = this.scene.now;
++      dash.age = 0;
++      dash.aim = aim;
++      dash.v.set(Math.cos(aim), Math.sin(aim));
++      this.dashId++;
+       this.attack = null;
+       this.queue.length = this.lastCombo = this.comboUntil = 0;
+       this.dashReadyAt = this.scene.now + DASH.cooldown;
+@@ -116,19 +144,18 @@
+     }
+ 
+     prepare(dt) {
+-      if (this.dead) {
+-        if (this.scene.now < this.respawnAt) return;
+-        this.reset();
+-      }
++      if (this.dead) return;
++      const multiplier = 1 + this.scene.momentum / 100;
+       if (this.dash) {
+         const { v, age } = this.dash;
+-        const speed = this.scene.tuning.dashSpeed * Math.min(1, (DASH.duration - age) / dt);
++        const speed = this.scene.tuning.dashSpeed * multiplier * Math.min(1, (DASH.duration - age) / dt);
+         this.body.setVelocity(v.x * speed, v.y * speed);
+         return;
+       }
+ 
+-      const dx = this.move.x * MOVE.speed - this.velocity.x;
+-      const dy = this.move.y * MOVE.speed - this.velocity.y;
++      const speed = MOVE.speed * multiplier;
++      const dx = this.move.x * speed - this.velocity.x;
++      const dy = this.move.y * speed - this.velocity.y;
+       const change = (this.move.lengthSq() ? MOVE.accel : MOVE.friction) * dt / 1000;
+       const fraction = Math.min(1, change / (Math.hypot(dx, dy) || 1));
+       this.velocity.x += dx * fraction;
+@@ -141,10 +168,8 @@
+         return;
+       }
+       attack.nextAge = attack.age + dt * this.scene.tuning.attackSpeed;
+-      const progress = age => cubic((age - attack.wind) / 64);
+-      const burst = attack.lunge * (progress(attack.nextAge) - progress(attack.age)) * 1000 / dt;
+-      const aim = unit(attack.aim);
+-      this.body.setVelocity(this.velocity.x * .36 + burst * aim.x, this.velocity.y * .36 + burst * aim.y);
++      const burst = attack.lunge * (cubic((attack.nextAge - attack.wind) / 64) - cubic((attack.age - attack.wind) / 64)) * 1000 / dt;
++      this.body.setVelocity(this.velocity.x * .36 + burst * Math.cos(attack.aim), this.velocity.y * .36 + burst * Math.sin(attack.aim));
+     }
+ 
+     finish(dt) {
+@@ -181,28 +206,52 @@
+     }
+ 
+     contact(attack) {
+-      const { aim, combo, heavy, reach, half } = attack;
+-      const targets = this.scene.targets.filter(target => !target.dead && inArc(this.x, this.y, aim, target, reach, half));
+-      targets.sort((a, b) => Math.hypot(a.x - this.x, a.y - this.y) - Math.hypot(b.x - this.x, b.y - this.y));
+-      if (!heavy) targets.length = Math.min(targets.length, 1);
+-      if (!targets.length) return;
+-      const push = heavy || combo === 3;
+-      const damage = heavy ? LIGHT_DAMAGE[0] * 2.2 : LIGHT_DAMAGE[combo - 1];
+-      this.scene.feel.contact(targets.map(target => target.hurt(damage, aim, push, heavy)), aim, push);
++      const { scene, weapon, x, y } = this;
++      const { aim, combo, heavy, reach, half, ranged } = attack;
++      if (ranged) {
++        scene.fire(x, y, aim, 520, weapon.damage[0], true, heavy);
++        return;
++      }
++      const strong = heavy || combo === 3;
++      const push = strong ? scene.tuning.knockback : 0;
++      const damage = weapon === WEAPONS[1] ? weapon.damage[0] : weapon.damage[heavy ? 3 : combo - 1];
++      let nearest = null, distance = Infinity;
++      for (const target of scene.targets) {
++        if (target.dead || !inArc(x, y, aim, target, reach, half)) continue;
++        const angle = Math.atan2(target.y - y, target.x - x);
++        if (heavy) scene.hit(target, damage, angle, push, true);
++        else {
++          const d = (target.x - x) ** 2 + (target.y - y) ** 2;
++          if (d < distance) { nearest = target; distance = d; }
++        }
++      }
++      if (nearest) scene.hit(nearest, damage, Math.atan2(nearest.y - y, nearest.x - x), push);
++      scene.flushHits(aim, strong);
+     }
+ 
+-    hurt(damage, aim) {
+-      if (this.phasing) { this.scene.feel.dodge(this); return; }
+-      if (this.dead || this.scene.now < this.hurtUntil) return;
++    skill() {
++      if (this.dead || this.scene.now < this.skillReadyAt - 1e-6) return;
++      this.skillReadyAt = this.scene.now + 6000;
++      this.scene.push();
++    }
++
++    hurt(damage, aim, source) {
++      const { scene } = this;
++      if (this.phasing) { scene.feel.dodge(this); return; }
++      if (this.dead || scene.now < this.hurtUntil) return;
++      if (scene.mods & MOD.fragile) damage *= 1.25;
+       this.hp = Math.max(0, this.hp - damage);
+-      this.hurtUntil = this.scene.now + 420;
++      this.hurtUntil = scene.now + 420;
++      scene.series = scene.momentum = 0;
+       this.attack = this.dash = null;
+       this.queue.length = this.lastCombo = this.comboUntil = 0;
+       if (this.dead) {
+         this.body.enable = false;
+-        this.respawnAt = this.scene.now + 950;
++        scene.cause = source;
+       }
+-      this.scene.feel.contact([{ actor: this, damage, dead: this.dead }], aim);
++      this.injury.damage = damage;
++      this.injury.dead = this.dead;
++      scene.feel.contact(this.injuryHits, aim);
+     }
+ 
+     render(g) {
+@@ -210,7 +259,7 @@
+       const visible = !this.dead || flash;
+       this.shadow.setVisible(!this.dead).setPosition(this.x, this.y + 8);
+       this.sprite.setVisible(visible).setTexture(flash ? 'player-white' : 'player');
+-      this.blade.setVisible(!this.dead);
++      this.blade.setVisible(!this.dead && this.weapon === WEAPONS[0]);
+       if (!visible) return;
+       const a = this.attack;
+       const bearing = a?.aim ?? this.dash?.aim ?? this.aim();
+@@ -236,29 +285,35 @@
+         bladeDistance += (6 * wind + 14 * swing) * (1 - relax);
+         bladeScale += (a.heavy ? .37 : .15) * (1 - relax);
+         const fade = 1 - cubic((a.age - a.contact) / 58);
+-        if (swing > 0 && fade > 0) {
++        if (!a.ranged && swing > 0 && fade > 0) {
+           const from = bearing - a.side * 1.25;
+           const to = bearing + a.side * (-1.22 + 2.22 * swing);
+           const color = a.heavy ? 0xffc684 : 0xd7fa9a;
+-          const sweep = (width, radius, tint, alpha) => g.lineStyle(width, tint, alpha * fade).beginPath()
+-            .arc(this.x, this.y - 12, radius, from, to, a.side < 0).strokePath();
+-          sweep(17, a.reach * .69, color, .21);
+-          sweep(7, a.reach * .74, color, .63);
+-          sweep(2, a.reach * .78, 0xffffdf, .92);
++          g.lineStyle(17, color, .21 * fade).beginPath().arc(this.x, this.y - 12, a.reach * .69, from, to, a.side < 0).strokePath();
++          g.lineStyle(7, color, .63 * fade).beginPath().arc(this.x, this.y - 12, a.reach * .74, from, to, a.side < 0).strokePath();
++          g.lineStyle(2, 0xffffdf, .92 * fade).beginPath().arc(this.x, this.y - 12, a.reach * .78, from, to, a.side < 0).strokePath();
+         } else if (a.heavy && a.age <= a.wind) {
+           g.lineStyle(2, 0xffc684, .75).beginPath().arc(this.x, this.y + 5, 28, -.5 * Math.PI, -.5 * Math.PI + 2 * Math.PI * wind).strokePath();
+         }
+       }
+-      const v = unit(bearing);
+-      const bx = this.x + v.x * shift;
+-      const by = this.y - 12 + v.y * shift;
++      const vx = Math.cos(bearing), vy = Math.sin(bearing);
++      const bx = this.x + vx * shift;
++      const by = this.y - 12 + vy * shift;
+       this.sprite.setPosition(bx, by).setScale(scaleX, scaleY).setAngle(clamp(tilt, -12, 12));
+-      this.blade.setPosition(bx + Math.cos(bladeAngle) * bladeDistance, by + Math.sin(bladeAngle) * bladeDistance)
+-        .setRotation(bladeAngle).setScale(bladeScale).setAlpha(this.dash ? .37 : .97);
++      const hx = Math.cos(bladeAngle), hy = Math.sin(bladeAngle);
++      const wx = bx + hx * bladeDistance, wy = by + hy * bladeDistance;
++      if (this.weapon === WEAPONS[0]) this.blade.setPosition(wx, wy).setRotation(bladeAngle).setScale(bladeScale).setAlpha(this.dash ? .37 : .97);
++      else if (!this.dead && this.weapon === WEAPONS[1]) {
++        g.lineStyle(4, 0xc1b78d).lineBetween(wx, wy, wx + hx * 29, wy + hy * 29);
++        g.lineStyle(13, 0xffd59b).lineBetween(wx + hx * 30 - hy * 11, wy + hy * 30 + hx * 11, wx + hx * 30 + hy * 11, wy + hy * 30 - hx * 11);
++      } else if (!this.dead) {
++        g.lineStyle(3, 0xe4fbad).beginPath().arc(bx + vx * 15, by + vy * 15, 20, bearing - 1.22, bearing + 1.22).strokePath();
++        g.lineStyle(1, 0xf9ffd4, .8).lineBetween(bx + vx * 22 - vy * 19, by + vy * 22 + vx * 19, bx + vx * 22 + vy * 19, by + vy * 22 - vx * 19);
++      }
+       if (this.phasing) g.lineStyle(2, 0xd7fa9a, .8).strokeEllipse(this.x, this.y + 5, 50, 32);
+       else if (!this.dead) {
+         g.lineStyle(1, 0xaed682, .6).strokeEllipse(this.x, this.y + 10, 40, 21);
+-        g.fillStyle(0xe7ffb8, .8).fillCircle(this.x + v.x * 70, this.y - 12 + v.y * 70, 2);
++        g.fillStyle(0xe7ffb8, .8).fillCircle(this.x + vx * 70, this.y - 12 + vy * 70, 2);
+       }
+     }
+   }
+@@ -274,7 +329,7 @@
+       this.point = new Phaser.Math.Vector2();
+       this.touches = [];
+       const canvas = scene.game.canvas;
+-      const ready = () => !scene.suspended;
++      const ready = () => !scene.suspended && scene.phase === 'fight' && !scene.bot;
+       const unlock = () => scene.feel.audio.unlock();
+       const mouse = event => {
+         const rect = canvas.getBoundingClientRect();
+@@ -295,12 +350,13 @@
+       window.addEventListener('keydown', event => {
+         if (!ready() || event.altKey || event.ctrlKey || event.metaKey || event.target.closest?.('input, button')) return;
+         const code = event.code;
+-        if (!KEYS[code] && code !== 'Space' && !code.startsWith('Shift')) return;
++        if (!KEYS[code] && code !== 'Space' && code !== 'KeyE' && !code.startsWith('Shift')) return;
+         event.preventDefault();
+         if (event.repeat) return;
+         unlock();
+         if (KEYS[code]) { this.keys.add(code); this.keyboard(); }
+         else if (code === 'Space') player.dodge();
++        else if (code === 'KeyE') player.skill();
+         else player.strike(player.aim(), true);
+       });
+       window.addEventListener('keyup', event => { if (this.keys.delete(event.code)) this.keyboard(); });
+@@ -315,7 +371,14 @@
+         if (down) input = player.strike(player.lastAim, false, true);
+         else player.steer(input, player.lastAim);
+       }, () => { input = null; });
+-      for (const [id, run] of [['touch-dash', () => player.dodge()], ['touch-heavy', () => player.strike(player.aim(), true, true)]]) {
++      const skill = document.createElement('button');
++      skill.id = 'touch-skill';
++      skill.className = $('touch-heavy').className;
++      skill.type = 'button';
++      skill.textContent = 'Толчок';
++      $('touch-heavy').after(skill);
++      for (const [id, run] of [['touch-dash', () => player.dodge()], ['touch-heavy', () => player.strike(player.aim(), true, true)],
++        ['touch-skill', () => player.skill()]]) {
+         $(id).addEventListener('pointerdown', event => {
+           event.preventDefault();
+           if (ready()) { unlock(); run(); }
+@@ -356,7 +419,7 @@
+       };
+       this.touches.push(clear);
+       element.addEventListener('pointerdown', event => {
+-        if (pointerId !== null || this.scene.suspended) return;
++        if (pointerId !== null || this.scene.suspended || this.scene.phase !== 'fight' || this.scene.bot) return;
+         event.preventDefault();
+         this.scene.feel.audio.unlock();
+         pointerId = event.pointerId;
+diff --git a/arena/src/feel.js b/arena/src/feel.js
+--- a/arena/src/feel.js
++++ b/arena/src/feel.js
+@@ -1,7 +1,7 @@
+ 'use strict';
+ 
+ (() => {
+-  const { clamp, cubic, back, mix, unit, format, STEP, mulberry32 } = ArenaLab;
++  const { cubic, back, mix, format, STEP, mulberry32 } = ArenaLab;
+   const PARTICLE_LIMIT = 40;
+ 
+   class Synth {
+@@ -86,28 +86,33 @@
+       this.scene = scene;
+       this.camera = scene.cameras.main;
+       this.audio = new Synth(scene);
+-      this.deaths = [];
+-      this.pendingNumbers = [];
++      this.deaths = Array.from({ length: PARTICLE_LIMIT }, () => ({}));
++      this.pendingNumbers = Array.from({ length: PARTICLE_LIMIT }, () => ({}));
++      this.spray = {};
++      this.frame = {};
++      this.dodgeLabel = { angle: 0, text: 'УКЛОНЕНИЕ', color: '#dcffa7' };
+       this.ghosts = Array.from({ length: 3 }, () => scene.add.image(0, 0, 'player').setDepth(3).setVisible(false));
+       this.bursts = Array.from({ length: 2 }, () => scene.add.image(0, 0, 'impact').setDepth(18).setVisible(false));
+       this.numbers = Array.from({ length: 3 }, () => scene.add.text(0, 0, '', {
+         fontFamily: 'Consolas, monospace', fontSize: '26px', fontStyle: 'bold', color: '#fff8da',
+         stroke: '#182019', strokeThickness: 4
+       }).setOrigin(.5).setDepth(22).setVisible(false));
++      for (const label of this.numbers) label.pulse = {};
+       this.emitter = scene.add.particles(0, 0, 'dot', {
+-        emitting: false, speed: { min: 70, max: 240 }, lifespan: 280, quantity: 6, maxAliveParticles: PARTICLE_LIMIT,
++        emitting: false, speed: { min: 70, max: 240 }, lifespan: 280, quantity: 6, maxParticles: PARTICLE_LIMIT,
+         scale: { start: 1, end: .05, ease: 'Cubic.easeOut' }, alpha: { start: 1, end: 0, ease: 'Cubic.easeOut' },
+         blendMode: 'ADD'
+       }).setDepth(16);
++      this.emitter.reserve(PARTICLE_LIMIT);
+       this.emitter.onParticleEmit(particle => {
+         const { x, y, aim, spread, speed, life } = this.spray;
+         const roll = this.scene.fxRandom;
+-        const v = unit(aim + (roll() - .5) * spread);
++        const angle = aim + (roll() - .5) * spread;
+         const power = speed * mix(.38, 1, roll());
+         // killAll recycles live particles without clearing their old position.
+         particle.setPosition(x, y);
+-        particle.velocityX = v.x * power;
+-        particle.velocityY = v.y * power;
++        particle.velocityX = Math.cos(angle) * power;
++        particle.velocityY = Math.sin(angle) * power;
+         particle.life = particle.lifeCurrent = life * mix(.66, 1, roll());
+       });
+       this.zoomBack = () => this.camera.zoomTo(this.scene.pixelScale, 130, 'Cubic.easeOut', true);
+@@ -125,7 +130,7 @@
+ 
+     reset() {
+       this.freeze = this.slow = this.frozenMs = this.now = 0;
+-      this.deaths.length = this.pendingNumbers.length = 0;
++      this.deathCount = this.pendingCount = this.pendingStart = 0;
+       this.emitter.killAll();
+       [...this.ghosts, ...this.bursts, ...this.numbers].forEach(sprite => sprite.setVisible(false));
+       this.indices = { burst: 0, number: 0 };
+@@ -140,11 +145,13 @@
+       const stopped = Math.min(ui, this.freeze);
+       this.freeze -= stopped;
+       this.frozenMs += stopped;
+-      if (!this.freeze && this.deaths.length) this.releaseDeaths();
++      if (!this.freeze && this.deathCount) this.releaseDeaths();
+       const slowed = Math.min(ui - stopped, this.slow);
+       this.slow -= slowed;
+       this.scale(paused && !step ? 0 : this.rate);
+-      return { ui: Math.min(ui, 50), world: Math.min(33, ui - stopped - slowed * .7) };
++      this.frame.ui = Math.min(ui, 50);
++      this.frame.world = Math.min(33, ui - stopped - slowed * .7);
++      return this.frame;
+     }
+ 
+     stop(ms, slow = 0) {
+@@ -161,7 +168,8 @@
+ 
+     burstParticles(x, y, count, aim, spread, speed, life) {
+       if (this.emitter.getAliveParticleCount() + count > PARTICLE_LIMIT) this.emitter.killAll();
+-      this.spray = { x, y, aim, spread, speed, life };
++      const s = this.spray;
++      s.x = x; s.y = y; s.aim = aim; s.spread = spread; s.speed = speed; s.life = life;
+       this.emitter.explode(count, x, y);
+     }
+ 
+@@ -187,8 +195,8 @@
+     }
+ 
+     contact(hits, angle, strong = false) {
+-      const solid = hits.some(hit => !hit.blocked);
+-      const death = hits.some(hit => hit.dead);
++      let solid = false, death = false;
++      for (const hit of hits) { solid ||= !hit.blocked || hit.dead; death ||= hit.dead; }
+       const tuning = this.scene.tuning;
+       if (solid) {
+         this.stop(death ? 100 : tuning.hitstop, death ? 200 : 0);
+@@ -196,39 +204,59 @@
+         this.zoom(1.03);
+       }
+       this.audio.hit(strong || death, !solid);
++      const vx = Math.cos(angle), vy = Math.sin(angle);
+       for (const hit of hits) {
+         const { x, y } = hit.actor;
+-        const v = unit(angle);
+         if (!hit.blocked) hit.actor.flashUntil = this.now + (hit.dead ? 85 : 40);
+-        this.star(x - v.x * 9, y - 11 - v.y * 9, angle, strong ? 1.38 : 1);
+-        this.burstParticles(x - v.x * 9, y - 11 - v.y * 9, hit.blocked ? 3 : 6, angle, 2.6, strong ? 290 : 225, 310);
+-        this.pendingNumbers.push({ at: this.scene.now + 10, x, y: y - 29, angle,
+-          text: hit.blocked ? 'БЛОК' : (strong ? '✦ ' : '') + format(hit.damage), color: hit.blocked ? '#bfc9b9' : '#fff0c5' });
+-        if (hit.dead) this.deaths.push({ x, y: y - 14 });
++        this.star(x - vx * 9, y - 11 - vy * 9, angle, strong ? 1.38 : 1);
++        this.burstParticles(x - vx * 9, y - 11 - vy * 9, hit.blocked ? 3 : 6, angle, 2.6, strong ? 290 : 225, 310);
++        if (this.pendingCount === PARTICLE_LIMIT) {
++          this.pendingStart = (this.pendingStart + 1) % PARTICLE_LIMIT;
++          this.pendingCount--;
++        }
++        const number = this.pendingNumbers[(this.pendingStart + this.pendingCount++) % PARTICLE_LIMIT];
++        number.at = this.scene.now + 10;
++        number.x = x; number.y = y - 29; number.angle = angle;
++        number.text = (hit.blocked ? 'БЛОК ' : strong ? '✦ ' : '') + format(hit.damage);
++        number.color = hit.blocked ? '#bfc9b9' : '#fff0c5';
++        if (hit.dead && this.deathCount < PARTICLE_LIMIT) {
++          const burst = this.deaths[this.deathCount++];
++          burst.x = x; burst.y = y - 14;
++        }
+       }
+     }
+ 
+     releaseDeaths() {
+-      if (this.emitter.getAliveParticleCount() + this.deaths.length * 20 > PARTICLE_LIMIT) this.emitter.killAll();
+-      for (const { x, y } of this.deaths) {
++      if (this.emitter.getAliveParticleCount() + this.deathCount * 20 > PARTICLE_LIMIT) this.emitter.killAll();
++      for (let i = 0; i < this.deathCount; i++) {
++        const { x, y } = this.deaths[i];
+         this.star(x, y, Math.PI / 4, 2.05);
+         this.burstParticles(x, y, 20, 0, 2 * Math.PI, 355, 515);
+       }
+-      this.deaths.length = 0;
++      this.deathCount = 0;
+     }
+ 
+     dodge(player) {
+-      this.label({ x: player.x, y: player.y - 30, angle: 0, text: 'УКЛОНЕНИЕ', color: '#dcffa7' });
++      this.dodgeLabel.x = player.x;
++      this.dodgeLabel.y = player.y - 30;
++      this.label(this.dodgeLabel);
+     }
+ 
+     label(data) {
+       const label = this.numbers[this.indices.number++ % this.numbers.length];
+-      label.pulse = { ...data, birth: this.now, dx: Math.cos(data.angle) * 20 + mix(-13, 13, this.scene.fxRandom()) };
++      const pulse = label.pulse;
++      pulse.x = data.x; pulse.y = data.y;
++      pulse.birth = this.now;
++      pulse.dx = Math.cos(data.angle) * 20 + mix(-13, 13, this.scene.fxRandom());
+       label.setText(data.text).setColor(data.color).setPosition(data.x, data.y).setScale(.55).setAlpha(1).setVisible(true);
+     }
+ 
+     render() {
+-      while (this.pendingNumbers.length && this.pendingNumbers[0].at <= this.scene.now) this.label(this.pendingNumbers.shift());
++      while (this.pendingCount && this.pendingNumbers[this.pendingStart].at <= this.scene.now) {
++        this.label(this.pendingNumbers[this.pendingStart]);
++        this.pendingStart = (this.pendingStart + 1) % PARTICLE_LIMIT;
++        this.pendingCount--;
++      }
+       for (const ghost of this.ghosts) {
+         if (!ghost.visible) continue;
+         const progress = (this.now - ghost.birth) / 215;
+diff --git a/arena/src/scenes.js b/arena/src/scenes.js
+--- a/arena/src/scenes.js
++++ b/arena/src/scenes.js
+@@ -1,19 +1,25 @@
+ 'use strict';
+ 
+ (() => {
+-  const { WIDTH, HEIGHT, STEP, FLOOR, SPAWN, Feel, Player, Target, Controls, Debug, loadTuning, mulberry32, PARTICLE_LIMIT } = ArenaLab;
++  const { WIDTH, HEIGHT, STEP, FLOOR, SPAWN, Feel, Player, Enemy, ENEMIES, ENEMY_LIMIT, Controls, Debug,
++    loadSave, writeSave, mulberry32, seedValue, segmentHit, clamp, WEAPONS, MUTATIONS, MOD, ARENAS, PARTICLE_LIMIT } = ArenaLab;
++  const FIRST = ['crawler', 'crawler', 'crawler', 'shooter'];
++  const MIXED = ['crawler', 'crawler', 'shooter', 'shooter', 'shield'];
++  const MAX_WAVE = 10;
++  const SHOT_LIMIT = 128;
++  const SHOT_RADIUS = 5;
+ 
+   function poly(g, points, color, alpha = 1) {
+     g.fillStyle(color, alpha).fillPoints(points.map(([x, y]) => ({ x, y })), true);
+   }
+ 
+-  function floor(g) {
+-    g.fillStyle(0x1b231e).fillRect(0, 0, WIDTH, HEIGHT);
+-    g.fillStyle(0x151d18).fillRect(0, 0, WIDTH, 87).fillRect(0, 500, WIDTH, 40);
++  function floor(g, ash = false) {
++    g.fillStyle(ash ? 0x241e25 : 0x1b231e).fillRect(0, 0, WIDTH, HEIGHT);
++    g.fillStyle(ash ? 0x20181f : 0x151d18).fillRect(0, 0, WIDTH, 87).fillRect(0, 500, WIDTH, 40);
+     g.fillStyle(0x354234).fillRect(0, 87, WIDTH, 1).fillRect(0, 499, WIDTH, 1);
+     g.fillStyle(0x121a15).fillRoundedRect(26, 94, 908, 402, 11);
+     g.fillStyle(0x394638).fillRoundedRect(32, 101, 896, 389, 8);
+-    g.fillStyle(0x243028).fillRoundedRect(FLOOR.x, FLOOR.y, FLOOR.width, FLOOR.height, 5);
++    g.fillStyle(ash ? 0x3c2e3b : 0x243028).fillRoundedRect(FLOOR.x, FLOOR.y, FLOOR.width, FLOOR.height, 5);
+     for (let i = 0; i < 14; i++) {
+       g.fillStyle(0x596b46, .028).fillEllipse(476, 292, 838 - i * 49, 350 - i * 20);
+     }
+@@ -31,12 +37,10 @@
+       g.beginPath().arc(480, 295, 170, i * Math.PI / 12, i * Math.PI / 12 + .06).strokePath();
+     }
+     g.lineStyle(1, 0x9daf87, .26).lineBetween(466, 295, 494, 295).lineBetween(480, 281, 480, 309);
+-    for (const [name, color] of [['player', 0xb0d78b], ['dummy', 0xf0bf89], ['runner', 0xe68e7b]]) {
+-      const [x, y] = SPAWN[name];
+-      g.fillStyle(color, .09).fillEllipse(x, y + 5, 97, 54);
+-      g.lineStyle(1, color, .28).strokeEllipse(x, y + 5, 94, 52).strokeEllipse(x, y + 5, 76, 42);
+-      g.lineStyle(2, color, .58).lineBetween(x - 52, y + 5, x - 43, y + 5).lineBetween(x + 43, y + 5, x + 52, y + 5);
+-    }
++    const [px, py] = SPAWN.player;
++    g.fillStyle(0xb0d78b, .09).fillEllipse(px, py + 5, 97, 54);
++    g.lineStyle(1, 0xb0d78b, .28).strokeEllipse(px, py + 5, 94, 52).strokeEllipse(px, py + 5, 76, 42);
++    g.lineStyle(2, 0xb0d78b, .58).lineBetween(px - 52, py + 5, px - 43, py + 5).lineBetween(px + 43, py + 5, px + 52, py + 5);
+     for (const y of [104, 484]) {
+       for (let i = 0; i < 11; i++) {
+         const x = 43 + i * 7;
+@@ -55,9 +59,9 @@
+   }
+ 
+   function actor(g, kind, white = false, hot = false) {
+-    const edge = kind === 'player' ? 0xd8fc9c : kind === 'dummy' ? 0xffbf87 : 0xff9987;
+-    const inner = kind === 'player' ? 0x374f32 : kind === 'dummy' ? 0x624531 : hot ? 0x9b483e : 0x633733;
+-    const deep = kind === 'player' ? 0x1b3026 : kind === 'dummy' ? 0x3a2b22 : 0x3e2528;
++    const edge = kind === 'player' ? 0xd8fc9c : 0xff9987;
++    const inner = kind === 'player' ? 0x374f32 : hot ? 0x9b483e : 0x633733;
++    const deep = kind === 'player' ? 0x1b3026 : 0x3e2528;
+     g.fillStyle(edge, .09).fillRoundedRect(5, 2, 54, 68, 25);
+     g.fillStyle(edge, .17).fillRoundedRect(8, 5, 48, 62, 23);
+     g.fillStyle(white ? 0xffffff : edge).fillRoundedRect(11, 7, 42, 58, 21);
+@@ -71,11 +75,6 @@
+       poly(g, [[15, 24], [26, 30], [38, 30], [49, 24], [47, 33], [38, 38], [26, 38], [17, 33]], 0x101c16);
+       poly(g, [[17, 26], [28, 31], [36, 31], [47, 26], [45, 31], [36, 34], [28, 34], [19, 31]], 0xe3ffac);
+       g.fillStyle(0xe2ffa2, .76).fillRect(31, 39, 2, 7);
+-    } else if (kind === 'dummy') {
+-      g.fillStyle(0x201d19).fillCircle(32, 30, 13);
+-      g.lineStyle(2, edge, .95).strokeCircle(32, 30, 10).strokeCircle(32, 30, 5);
+-      g.fillStyle(0xffe2b8).fillCircle(32, 30, 2.4);
+-      g.lineStyle(1, edge, .7).lineBetween(32, 16, 32, 20).lineBetween(32, 40, 32, 44);
+     } else {
+       poly(g, [[16, 23], [32, 28], [48, 23], [45, 37], [32, 45], [19, 37]], 0x241c21);
+       poly(g, [[18, 25], [30, 30], [29, 35], [21, 32]], hot ? 0xffe0b8 : 0xffa18f);
+@@ -95,10 +94,11 @@
+         g.generateTexture(key, width, height);
+       };
+       texture('floor', WIDTH, HEIGHT, floor);
++      texture('floor-ash', WIDTH, HEIGHT, s => floor(s, true));
+       texture('shadow', 76, 34, s => {
+         for (let i = 0; i < 5; i++) s.fillStyle(0x020905, .13).fillEllipse(38, 17, 75 - i * 9, 32 - i * 4);
+       });
+-      for (const kind of ['player', 'dummy', 'runner']) {
++      for (const kind of ['player', 'runner']) {
+         texture(kind, 64, 72, s => actor(s, kind));
+         texture(`${kind}-white`, 64, 72, s => actor(s, kind, true));
+       }
+@@ -126,29 +126,39 @@
+ 
+     create() {
+       this.seed = ArenaLab.seed;
+-      this.tuning = loadTuning();
++      this.save = loadSave();
++      this.tuning = this.save.tuning;
+       this.now = this.steps = 0;
+       this.pixelScale = 1;
+       this.paused = false;
+       this.suspended = ArenaLab.suspended;
++      this.mode = 'run';
++      this.arena = ARENAS[0];
+       this.physics.world.setBounds(FLOOR.x, FLOOR.y, FLOOR.width, FLOOR.height);
+-      this.add.image(WIDTH / 2, HEIGHT / 2, 'floor');
++      this.background = this.add.image(WIDTH / 2, HEIGHT / 2, 'floor');
+       this.ink = this.add.graphics().setDepth(12);
+       this.feel = new Feel(this);
+       this.player = new Player(this);
+-      this.dummy = new Target(this, 'dummy', SPAWN.dummy);
+-      this.runner = new Target(this, 'runner', SPAWN.runner);
+-      this.targets = [this.dummy, this.runner];
+-      this.physics.add.collider(this.player.body, this.dummy.body, null, () => !this.player.dash);
+-      this.physics.add.overlap(this.player.body, this.runner.body, () => this.runner.touchPlayer());
++      this.targets = [];
++      this.freeTargets = Array.from({ length: ENEMY_LIMIT }, () => new Enemy(this));
++      this.shots = Array.from({ length: SHOT_LIMIT }, () => ({ active: false }));
++      this.marks = Array.from({ length: 32 }, () => ({ until: 0 }));
++      this.hits = [];
++      this.hitPool = Array.from({ length: ENEMY_LIMIT }, () => ({}));
++      this.blasts = [];
++      this.offers = [];
++      this.pickPool = [];
+       this.events.off('update', this.cameras.update, this.cameras);
+       this.scale.on('resize', this.resize, this);
+       this.resize();
+       this.controls = new Controls(this);
+       this.debug = new Debug(this);
+       this.events.on('preupdate', this.beginFrame, this);
+-      this.reset();
+-      console.assert(this.children.list.length + PARTICLE_LIMIT <= 60, 'Бюджет объектов арены превышен');
++      if (ArenaLab.bot) {
++        this.bot = new ArenaLab.Bot(this);
++        this.bot.start();
++      } else this.menu();
++      console.assert(this.freeTargets.length + this.targets.length === ENEMY_LIMIT && PARTICLE_LIMIT <= 500, 'Бюджет арены');
+     }
+ 
+     resize() {
+@@ -179,64 +189,388 @@
+     }
+ 
+     reset() {
++      if (this.bot) return;
++      if (this.phase === 'fight') this.startRun(this.player.weapon);
++      else this.menu();
++    }
++
++    unlocked(item) { return this.mode === 'sandbox' || !item.price || this.save.unlocks.includes(item.id); }
++
++    buy(item) {
++      if (this.phase !== 'menu' || this.unlocked(item) || this.save.essence < item.price) return;
++      this.save.essence -= item.price;
++      this.save.unlocks.push(item.id);
++      writeSave(this.save);
++      this.debug.menu();
++    }
++
++    menu(mode = this.mode, fresh = false) {
++      if (mode === 'daily') this.seed = seedValue(`daily:${new Date().toISOString().slice(0, 10)}`);
++      else if (mode !== this.mode || fresh) this.seed = ArenaLab.fixedSeed ? ArenaLab.seed : seedValue(null);
++      this.mode = mode;
++      this.phase = 'menu';
++      if (!this.unlocked(this.arena)) this.arena = ARENAS[0];
++      this.background.setTexture(this.arena === ARENAS[0] ? 'floor' : 'floor-ash');
++      this.clearRound();
++      this.now = this.wave = this.earned = this.series = this.momentum = this.mods = 0;
++      this.paused = false;
++      this.player.reset();
++      this.controls.clear();
++      this.feel.reset();
++      this.debug.pause(false);
++      this.debug.show(false);
++      this.debug.menu();
++    }
++
++    selectArena(arena) {
++      if (!this.unlocked(arena)) this.buy(arena);
++      else {
++        this.arena = arena;
++        this.background.setTexture(arena === ARENAS[0] ? 'floor' : 'floor-ash');
++        this.debug.menu();
++      }
++    }
++
++    startRun(weapon) {
++      if (!this.bot && !this.unlocked(weapon)) return;
+       this.now = this.accumulator = this.steps = 0;
++      this.wave = this.earned = this.kills = this.series = this.best = this.momentum = this.mods = this.chainHits = 0;
++      this.cause = '';
+       this.random = mulberry32(this.seed);
+       this.fxRandom = mulberry32(this.seed ^ 0xa511e9b3);
++      this.offerRandom = mulberry32(this.seed ^ 0x51f15e1d);
++      this.summonRandom = mulberry32(this.seed ^ 0x3b1ca1e5);
+       this.controls.clear();
+       this.feel.reset();
+-      this.player.reset();
+-      for (const target of this.targets) target.reset();
+-      this.paint();
++      this.player.reset(weapon);
++      this.background.setTexture(this.arena === ARENAS[0] ? 'floor' : 'floor-ash');
++      this.debug.pause(false);
++      this.debug.close();
++      this.nextWave();
+     }
+ 
++    clearRound() {
++      for (const target of this.targets) { target.release(); this.freeTargets.push(target); }
++      this.targets.length = this.hits.length = this.blasts.length = this.living = 0;
++      this.markIndex = this.shotIndex = 0;
++      for (const shot of this.shots) shot.active = false;
++      for (const mark of this.marks) mark.until = 0;
++    }
++
++    nextWave() {
++      this.clearRound();
++      this.phase = 'fight';
++      this.wave++;
++      this.accumulator = 0;
++      this.player.attack = this.player.dash = null;
++      this.player.velocity.reset();
++      this.player.queue.length = this.player.lastCombo = this.player.comboUntil = 0;
++      const table = this.wave === 1 ? FIRST : MIXED;
++      const count = Math.min(14, 3 + this.wave);
++      for (let i = 0; i < count; i++) {
++        const kind = table[Math.floor(this.random() * table.length)];
++        const boss = i === 0 && this.wave % MAX_WAVE === 0;
++        this.spawn(boss ? 'boss' : kind, !boss && i === 0 && this.wave % 5 === 0, this.random, i);
++      }
++    }
++
++    spawn(kind, elite, random, slot) {
++      const target = this.freeTargets.pop();
++      if (!target) return;
++      const margin = ENEMIES[kind].radius + 7;
++      const { x, y, width, height } = FLOOR;
++      const edge = Math.floor(random() * 4), pos = random();
++      target.spawn(kind, elite, edge < 2 ? x + margin + (width - 2 * margin) * pos : edge === 2 ? x + margin : x + width - margin,
++        edge >= 2 ? y + margin + (height - 2 * margin) * pos : edge === 0 ? y + margin : y + height - margin, slot);
++      this.targets.push(target);
++      this.living++;
++    }
++
++    summon() {
++      this.spawn('crawler', false, this.summonRandom, 0);
++      this.spawn('crawler', false, this.summonRandom, 1);
++    }
++
++    betweenWaves() {
++      const reward = this.wave % MAX_WAVE === 0 ? 50 : this.wave % 5 === 0 ? 15 : 10;
++      this.earned += reward;
++      if (!this.bot && this.mode !== 'sandbox') {
++        this.save.essence = Math.min(Number.MAX_SAFE_INTEGER, this.save.essence + reward);
++        writeSave(this.save);
++      }
++      if (this.mode !== 'sandbox' && this.wave === MAX_WAVE) { this.end(true); return; }
++      this.phase = 'choice';
++      this.controls.clear();
++      for (const shot of this.shots) shot.active = false;
++      this.offers.length = this.pickPool.length = 0;
++      // Once fewer than three new mutations remain, taking an active one keeps the build unchanged.
++      for (let acquired = 0; acquired < 2 && this.offers.length < 3; acquired++) {
++        this.pickPool.length = 0;
++        for (const item of MUTATIONS) if (this.unlocked(item) && Boolean(this.mods & MOD[item.id]) === Boolean(acquired)) {
++          this.pickPool.push(item);
++        }
++        while (this.pickPool.length && this.offers.length < 3) {
++          const i = Math.floor(this.offerRandom() * this.pickPool.length);
++          this.offers.push(this.pickPool[i]);
++          this.pickPool[i] = this.pickPool[this.pickPool.length - 1];
++          this.pickPool.pop();
++        }
++      }
++      if (!this.bot) this.debug.choice();
++    }
++
++    choose(item) {
++      if (this.phase !== 'choice' || !this.offers.includes(item)) return;
++      const bit = MOD[item.id];
++      if (bit === MOD.vampire && !(this.mods & bit)) {
++        this.player.maxHp *= .8;
++        this.player.hp = Math.min(this.player.hp, this.player.maxHp);
++      }
++      this.mods |= bit;
++      this.debug.close();
++      this.nextWave();
++    }
++
++    end(win) {
++      this.phase = 'result';
++      this.won = win;
++      this.controls.clear();
++      if (!this.bot) this.debug.result(win);
++    }
++
++    get damageScale() {
++      return (this.mods & MOD.fragile ? 1.4 : 1) * (this.mods & MOD.greed ? 1 + Math.min(.25, this.earned * .0025) : 1);
++    }
++
++    deal(target, amount, angle, push, pierce, report, burn = false) {
++      if (target.dead || this.player.dead) return 0;
++      const hp = target.hp;
++      const damage = target.hurt(amount, angle, push, pierce);
++      const dead = target.hp <= 0;
++      if (!target.blocked || dead) target.flashUntil = this.feel.now + (dead ? 85 : 40);
++      if (report) {
++        const hit = this.hitPool[this.hits.length];
++        hit.actor = target; hit.damage = damage; hit.dead = dead; hit.blocked = target.blocked;
++        this.hits.push(hit);
++      }
++      this.best = Math.max(this.best, damage);
++      if (this.mods & MOD.vampire) this.player.hp = Math.min(this.player.maxHp, this.player.hp + Math.min(hp, damage) * .05);
++      if (dead) {
++        this.living--;
++        this.kills++;
++        this.series++;
++        if (this.mods & MOD.momentum) this.momentum = Math.min(30, this.momentum + (burn && (this.mods & MOD.fire) ? 4 : 2));
++        if (target.kind === 'crawler') this.blasts.push(target);
++      }
++      return damage;
++    }
++
++    hit(target, amount, angle, push = 0, pierce = false) {
++      const damage = this.deal(target, amount * this.damageScale, angle, push, pierce, true);
++      if (!damage) return;
++      if (this.mods & MOD.blood) this.stackBlood(target);
++      if ((this.mods & MOD.chain) && ++this.chainHits % 3 === 0) this.chain(target, damage * .6);
++    }
++
++    stackBlood(target) {
++      if (++target.blood < 5) return;
++      target.blood = 0;
++      this.mark(target.x, target.y, 80, 0xff577b);
++      for (const other of this.targets) {
++        const dx = other.x - target.x, dy = other.y - target.y;
++        if (dx * dx + dy * dy <= 80 ** 2) this.deal(other, 40 * this.damageScale, Math.atan2(dy, dx), 0, true, false);
++      }
++    }
++
++    chain(target, damage) {
++      let from = target, first = null;
++      for (let i = 0; i < 2; i++) {
++        let near = null, dist = Infinity;
++        for (const other of this.targets) if (!other.dead && other !== target && other !== first) {
++          const d = (other.x - from.x) ** 2 + (other.y - from.y) ** 2;
++          if (d < dist) { near = other; dist = d; }
++        }
++        if (!near) break;
++        this.mark(from.x, from.y, 0, 0xa7defd, near.x, near.y);
++        this.deal(near, damage, Math.atan2(near.y - from.y, near.x - from.x), 0, true, false);
++        if (this.mods & MOD.blood) this.stackBlood(near);
++        if (!first) first = near;
++        from = near;
++      }
++    }
++
++    flushHits(aim, strong) {
++      if (this.hits.length) this.feel.contact(this.hits, aim, strong);
++      this.hits.length = 0;
++    }
++
++    mark(x, y, r, color, ex = 0, ey = 0) {
++      const m = this.marks[this.markIndex++ % this.marks.length];
++      m.x = x; m.y = y; m.r = r; m.color = color; m.ex = ex; m.ey = ey;
++      m.until = this.feel.now + 245;
++    }
++
++    push() {
++      const { x, y } = this.player;
++      this.mark(x, y, 105, 0xe2ffab);
++      for (const target of this.targets) {
++        const dx = target.x - x, dy = target.y - y;
++        if (!target.dead && dx * dx + dy * dy <= 105 ** 2) this.hit(target, 12, Math.atan2(dy, dx), 120);
++      }
++      this.flushHits(this.player.aim(), true);
++    }
++
++    dashHits(px, py) {
++      const { player } = this;
++      const dash = player.dash;
++      if (!dash) return;
++      for (const target of this.targets) if (!target.dead && target.lastDash !== player.dashId &&
++        segmentHit(px - target.prevX, py - target.prevY, player.x - target.x, player.y - target.y, 0, 0,
++          target.radius + player.radius) !== Infinity) {
++        target.lastDash = player.dashId;
++        this.hit(target, 12, dash.aim, 0, true);
++        if (this.mods & MOD.fire) {
++          target.burnAt = this.now + 250;
++          target.burnUntil = this.now + 2000;
++        }
++      }
++      this.flushHits(dash.aim, false);
++    }
++
++    fire(x, y, aim, speed, damage, friendly, pierce, source) {
++      for (let i = 0; i < this.shots.length; i++) {
++        const shot = this.shots[this.shotIndex++ % this.shots.length];
++        if (shot.active) continue;
++        shot.active = true;
++        shot.x = x; shot.y = y; shot.vx = Math.cos(aim) * speed; shot.vy = Math.sin(aim) * speed;
++        shot.damage = damage; shot.friendly = friendly; shot.pierce = pierce; shot.source = source; shot.aim = aim;
++        break;
++      }
++    }
++
++    moveShots(px, py) {
++      const { player } = this;
++      for (const s of this.shots) if (s.active) {
++        const x = s.x + s.vx * STEP / 1000, y = s.y + s.vy * STEP / 1000;
++        if (s.friendly) {
++          let first = null, t = Infinity;
++          for (const enemy of this.targets) if (!enemy.dead) {
++            const entry = segmentHit(s.x, s.y, x, y, enemy.x, enemy.y, enemy.radius + SHOT_RADIUS);
++            if (entry < t) { first = enemy; t = entry; }
++          }
++          if (first) {
++            this.hit(first, s.damage, s.aim, 0, s.pierce);
++            this.flushHits(s.aim, s.pierce);
++            s.active = false;
++          }
++        } else {
++          const entry = segmentHit(s.x - px, s.y - py, x - player.x, y - player.y, 0, 0, player.radius + SHOT_RADIUS);
++          if (entry !== Infinity) {
++            if (player.dash && (this.mods & MOD.reflect)) {
++              s.x += (x - s.x) * entry; s.y += (y - s.y) * entry;
++              s.friendly = s.pierce = true;
++              s.vx = -s.vx; s.vy = -s.vy; s.damage *= 1.5; s.aim += Math.PI;
++              this.mark(s.x, s.y, 23, 0xc2fbff);
++              continue;
++            }
++            player.hurt(s.damage, s.aim, s.source);
++            s.active = false;
++          }
++        }
++        s.x = x; s.y = y;
++        if (x < FLOOR.x || x > FLOOR.x + FLOOR.width || y < FLOOR.y || y > FLOOR.y + FLOOR.height) s.active = false;
++      }
++    }
++
++    explodeCrawlers() {
++      const { player } = this;
++      for (const target of this.blasts) {
++        const dx = player.x - target.x, dy = player.y - target.y;
++        this.mark(target.x, target.y, 40, 0xff8d5e);
++        if (dx * dx + dy * dy <= 40 ** 2) player.hurt(target.elite ? 15.6 : 12, Math.atan2(dy, dx),
++          target.elite ? 'Взрыв элитного ползуна' : 'Взрыв ползуна');
++      }
++      this.blasts.length = 0;
++    }
++
+     beginFrame(_time, delta) {
+-      const paused = this.paused || this.suspended;
+-      const step = !this.suspended && this.paused && this.steps > 0;
+-      if (step) this.steps--;
+-      const raw = this.skipDelta ? 0 : Math.max(0, this.game.loop.rawDelta);
+-      this.skipDelta = false;
+-      this.frame = this.feel.advance(raw, paused, step, delta);
++      if (!this.bot?.fast) {
++        const step = !this.suspended && this.paused && this.steps > 0;
++        if (step) this.steps--;
++        const raw = this.skipDelta ? 0 : Math.max(0, this.game.loop.rawDelta);
++        this.skipDelta = false;
++        this.frame = this.feel.advance(raw, this.paused || this.suspended, step, delta);
++      }
+       if (Math.min(2, window.devicePixelRatio || 1) !== this.dpr && !this.suspended) this.resize();
+     }
+ 
+     update(time) {
+-      if (!this.frame) return;
+-      if (this.frame.world > 0) {
+-        this.accumulator += this.frame.world;
+-        while (this.accumulator >= STEP - 1e-7) {
+-          this.accumulator = Math.max(0, this.accumulator - STEP);
+-          this.now += STEP;
+-          this.player.prepare(STEP);
+-          for (const target of this.targets) target.prepare(STEP);
+-          const world = this.physics.world;
+-          world.update(time, STEP * world.timeScale);
+-          world.postUpdate();
+-          this.player.finish(STEP);
+-          if (this.feel.freeze > 0) break;
+-        }
+-      }
+-      if (this.frame.ui) this.cameras.update(time, this.frame.ui);
++      if (this.bot) this.bot.update(time);
++      else if (this.frame) this.runSteps(time, this.frame.world);
++      if (this.frame?.ui) this.cameras.update(time, this.frame.ui);
+       this.paint();
+       this.debug.render(time, this.children.list.length + this.feel.emitter.getAliveParticleCount());
+     }
+ 
++    runSteps(time, delta) {
++      if (delta <= 0 || this.phase !== 'fight') return;
++      this.accumulator += delta;
++      while (this.accumulator >= STEP - 1e-7) {
++        this.accumulator = Math.max(0, this.accumulator - STEP);
++        this.now += STEP;
++        this.bot?.act();
++        const { player } = this;
++        const px = player.x, py = player.y;
++        player.prepare(STEP);
++        for (const target of this.targets) target.prepare(STEP);
++        const world = this.physics.world;
++        world.update(time, STEP * world.timeScale);
++        world.postUpdate();
++        this.dashHits(px, py);
++        this.moveShots(px, py);
++        for (const target of this.targets) target.touchPlayer(px, py);
++        if (!player.dead) player.finish(STEP);
++        this.explodeCrawlers();
++        if (player.dead) this.end(false);
++        else if (!this.living) this.betweenWaves();
++        if (this.phase !== 'fight' || this.feel.freeze > 0) break;
++      }
++    }
++
+     paint() {
+       const g = this.ink.clear();
+       this.player.render(g);
+-      for (const target of this.targets) target.render(g);
++      for (let i = this.targets.length - 1; i >= 0; i--) {
++        const target = this.targets[i];
++        if (target.hp <= 0 && this.feel.now >= target.flashUntil) {
++          target.release();
++          this.targets[i] = this.targets[this.targets.length - 1];
++          this.targets.pop();
++          this.freeTargets.push(target);
++        } else target.render(g);
++      }
++      for (const s of this.shots) if (s.active) {
++        const color = s.friendly ? 0xd9ffae : 0xff987a;
++        g.lineStyle(4, color, .75).lineBetween(s.x, s.y, s.x - s.vx * .023, s.y - s.vy * .023);
++        g.fillStyle(color).fillCircle(s.x, s.y, SHOT_RADIUS);
++      }
++      for (const m of this.marks) if (m.until > this.feel.now) {
++        const t = (m.until - this.feel.now) / 245;
++        g.lineStyle(3, m.color, t);
++        if (m.r) g.strokeCircle(m.x, m.y, m.r * (1 - .4 * t));
++        else g.lineBetween(m.x, m.y, m.ex, m.ey);
++      }
+       this.feel.render();
+       if (this.tuning.hitboxes) this.drawHitboxes(g);
+     }
+ 
+     drawHitboxes(g) {
+       g.lineStyle(1, 0x8ffac2, .85).strokeRect(FLOOR.x, FLOOR.y, FLOOR.width, FLOOR.height);
+-      const actors = [this.player, ...this.targets];
+-      for (const actor of actors) if (!actor.dead) {
+-        g.lineStyle(1, actor === this.player ? 0x9affdf : 0xffba9e, .95).strokeCircle(actor.x, actor.y, actor.radius);
+-        g.lineBetween(actor.x - 3, actor.y, actor.x + 3, actor.y).lineBetween(actor.x, actor.y - 3, actor.x, actor.y + 3);
+-      }
++      const p = this.player;
++      if (!p.dead) g.lineStyle(1, 0x9affdf, .95).strokeCircle(p.x, p.y, p.radius);
++      for (const actor of this.targets) if (!actor.dead) g.lineStyle(1, 0xffba9e, .95).strokeCircle(actor.x, actor.y, actor.radius);
+       const a = this.player.attack;
+-      if (a) {
++      if (a && !a.ranged) {
+         const { x, y } = this.player;
+         const color = a.contacted ? 0xffc087 : 0xabffc9;
+         g.fillStyle(color, .13).lineStyle(1.5, color, .9).beginPath().moveTo(x, y)
+diff --git a/arena/src/debug.js b/arena/src/debug.js
+--- a/arena/src/debug.js
++++ b/arena/src/debug.js
+@@ -1,8 +1,12 @@
+ 'use strict';
+ 
+ (() => {
+-  const { $, clamp, setText, format, STATES } = ArenaLab;
+-  const STORAGE = 'arena.tuning.v1';
++  const { $, clamp, setText, format, clock, seedCode, WEAPONS, MUTATIONS, MOD, ARENAS } = ArenaLab;
++  const STORAGE = 'arena.save.v2';
++  const LEGACY = 'arena.tuning.v1';
++  const SHOP = MUTATIONS.filter(item => item.price);
++  const PAID = [...WEAPONS.filter(item => item.price), ...SHOP, ...ARENAS.filter(item => item.price)];
++  const MODES = { run: 'Забег', sandbox: 'Песочница', daily: 'Сид дня' };
+   const SLIDERS = [
+     ['hitstop', 'Хитстоп', 60, 0, 150, 1, ' мс'],
+     ['shake', 'Тряска', .004, 0, .02, .0005, ' %', 100],
+@@ -13,14 +17,27 @@
+     ['volume', 'Громкость', .55, 0, 1, .01, ' %', 100]
+   ];
+ 
+-  function loadTuning() {
+-    let saved = {};
+-    try { saved = JSON.parse(localStorage.getItem(STORAGE)) || {}; } catch { /* file:// can deny storage */ }
+-    const tuning = { hitboxes: saved.hitboxes === true };
+-    for (const [key, , initial, min, max] of SLIDERS) tuning[key] = Number.isFinite(saved[key]) ? clamp(saved[key], min, max) : initial;
+-    return tuning;
++  function writeSave(save, storage) {
++    try { (storage || localStorage).setItem(STORAGE, JSON.stringify(save)); } catch { /* file:// can deny storage */ }
+   }
+ 
++  function loadSave(storage) {
++    const read = key => {
++      try { return JSON.parse((storage || localStorage).getItem(key)); } catch { return null; }
++    };
++    const saved = read(STORAGE);
++    const settings = saved?.tuning && typeof saved.tuning === 'object' ? saved.tuning : read(LEGACY) || {};
++    const tuning = { hitboxes: settings.hitboxes === true };
++    for (const [key, , initial, min, max] of SLIDERS) tuning[key] = Number.isFinite(settings[key]) ? clamp(settings[key], min, max) : initial;
++    const save = {
++      tuning,
++      essence: Number.isSafeInteger(saved?.essence) && saved.essence >= 0 ? saved.essence : 0,
++      unlocks: Array.isArray(saved?.unlocks) ? PAID.filter(item => saved.unlocks.includes(item.id)).map(item => item.id) : []
++    };
++    if (settings !== saved?.tuning) writeSave(save, storage);
++    return save;
++  }
++
+   class Debug {
+     constructor(scene) {
+       this.scene = scene;
+@@ -28,9 +45,9 @@
+       this.ui = Object.fromEntries(['seed', 'health', 'health-fill', 'combo', 'total-damage', 'dash-status', 'dash-fill',
+         'runner-state', 'paused', 'tuning', 'tuning-toggle', 'sound-toggle', 'pause', 'step', 'fps', 'objects', 'frozen'].map(id => [id, $(id)]));
+       this.sliders = {};
+-      this.lastMetrics = -Infinity;
++      this.lastMetrics = this.lastHud = -Infinity;
+       const ui = this.ui;
+-      setText(ui.seed, ArenaLab.seedCode(scene.seed));
++      this.runUI();
+       for (const [key, name, , min, max, step, suffix, factor = 1] of SLIDERS) {
+         const label = document.createElement('label');
+         const title = document.createElement('span');
+@@ -84,7 +101,7 @@
+     change(key, value) {
+       if (key === 'volume' && this.tuning.volume > 0) this.previousVolume = this.tuning.volume;
+       this.tuning[key] = value;
+-      try { localStorage.setItem(STORAGE, JSON.stringify(this.tuning)); } catch { /* keep live values */ }
++      writeSave(this.scene.save);
+       if (key === 'volume') {
+         this.scene.feel.audio.volume(value);
+         this.syncSound();
+@@ -100,6 +117,7 @@
+     }
+ 
+     pause(on) {
++      if (on && this.scene.bot) return;
+       this.scene.paused = on;
+       this.scene.steps = 0;
+       this.ui.paused.hidden = !on;
+@@ -108,24 +126,210 @@
+       setText(this.ui.pause, on ? 'Продолжить' : 'Пауза');
+     }
+ 
++    runUI() {
++      const { scene, ui } = this;
++      const screen = $('screen');
++      for (const id of ['total-damage', 'runner-state']) {
++        const group = ui[id]?.parentElement;
++        if (group && !group.contains(ui.health) && !group.contains(ui['dash-status']) && !group.contains(screen)) group.style.display = 'none';
++      }
++      const style = document.createElement('style');
++      style.textContent = `
++        #screen { position:relative }
++        #rotation[hidden], .run-portrait[hidden] { display:none !important }
++        #touch-skill { translate:-118% 0; font-size:10px; padding-inline:0 }
++        .run-hud { position:absolute; z-index:4; top:4px; left:50%; transform:translateX(-50%); width:max-content; max-width:98%;
++          pointer-events:none; display:flex; justify-content:center; flex-wrap:wrap; gap:3px; color:#eef6dd; font:700 clamp(10px,2vw,14px)/1.2 system-ui,sans-serif }
++        .run-hud span { background:#18231c; border:1px solid #687b59; border-radius:5px; padding:2px 5px; white-space:nowrap }
++        .run-dialog { box-sizing:border-box; width:min(660px,calc(100% - 22px)); max-height:calc(100dvh - 22px); overflow:auto; margin:auto;
++          border:1px solid #839777; border-radius:12px; padding:clamp(12px,3vw,24px); background:#1b251e; color:#f1f6e3; font:15px/1.35 system-ui,sans-serif }
++        .run-dialog::backdrop { background:#09120dd6 }
++        .run-dialog [hidden] { display:none !important }
++        .run-dialog h2 { margin:0 0 .5rem; font-size:clamp(19px,5vw,25px) }
++        .run-dialog p { margin:.55em 0 }
++        .run-dialog small { display:block; font:inherit; font-size:.83em; color:#d0ddc2 }
++        .run-dialog .run-row, .run-dialog .run-options { display:flex; gap:6px; flex-wrap:wrap; margin:.55em 0 }
++        .run-dialog .run-options button { flex:1 1 143px }
++        .run-dialog button { padding:8px 10px; min-height:39px; border:1px solid #81966e; border-radius:6px; color:inherit;
++          background:#2a3a2b; font:inherit; cursor:pointer; white-space:normal }
++        .run-dialog button[aria-pressed="true"] { border-color:#e1ffa8; background:#40563b }
++        .run-dialog button:disabled { opacity:.56; cursor:default }
++        .run-dialog :focus-visible { outline:2px solid #e1ffa8; outline-offset:2px }
++        .run-dialog dl { margin:.6em 0; display:grid; grid-template-columns:auto 1fr; gap:3px 10px }
++        .run-dialog dd { margin:0; overflow-wrap:anywhere }
++        .run-dialog dt { color:#c5d4b9 }
++        html.run-portrait-on { overflow:auto }
++        .run-portrait-on body { display:block; width:100%; min-width:0; min-height:100dvh; height:auto; overflow:auto; margin:0 }
++        .run-portrait-on .bench { width:100%; max-width:100vw; min-width:0 }
++        .run-portrait { position:relative; width:min(960px,calc(100vw - 16px)); margin:8px auto }
++        .run-portrait > #screen { display:block; box-sizing:border-box; width:100% !important; height:auto !important; aspect-ratio:16/9;
++          min-width:0; min-height:0; max-width:none; max-height:none; margin:0; inset:auto; transform:none; overflow:hidden }
++        .run-touch-row { display:grid; grid-template-columns:1fr repeat(3,.8fr) 1fr; align-items:center; gap:5px; margin:8px 0; touch-action:none }
++        .run-touch-row > :is(#move-stick,#aim-stick,#touch-dash,#touch-heavy,#touch-skill) { position:relative !important; inset:auto !important;
++          display:grid !important; place-items:center; justify-self:center; width:100%; max-width:62px; min-width:0; height:auto;
++          aspect-ratio:1; margin:0; transform:none; translate:none; touch-action:none; pointer-events:auto }
++      `;
++      document.head.append(style);
++      const hud = document.createElement('div');
++      hud.className = 'run-hud';
++      hud.innerHTML = '<span></span><span></span><span></span><span></span><span></span><span></span>';
++      this.hud = hud.children;
++      screen.append(hud);
++      this.portraitLayout(screen);
++
++      const dialog = this.dialog = document.createElement('dialog');
++      dialog.className = 'run-dialog';
++      dialog.setAttribute('aria-labelledby', 'run-title');
++      const card = '<button type="button"><b></b><small></small></button>';
++      dialog.innerHTML = `
++        <h2 id="run-title"></h2>
++        <section data-panel="menu">
++          <div class="run-row"><button type="button" data-mode="run">Забег</button>
++            <button type="button" data-mode="sandbox">Песочница</button><button type="button" data-mode="daily">Сид дня</button></div>
++          <p data-bank></p><p>Выбери оружие</p><div class="run-options" data-weapons>${card.repeat(3)}</div>
++          <p>Арена</p><div class="run-row" data-arenas>${card.repeat(ARENAS.length)}</div>
++          <details><summary>Разблокировки мутаций</summary><div class="run-options" data-shop>${card.repeat(SHOP.length)}</div></details>
++          <p><small>WASD / стрелки — ходьба · ЛКМ / ПКМ — атака / тяжёлый удар · Пробел — рывок · E — толчок</small></p>
++        </section>
++        <section data-panel="choice" hidden><p>Выбери одну мутацию, чтобы начать следующую волну.</p>
++          <div class="run-options" data-offers>${card.repeat(3)}</div></section>
++        <section data-panel="result" hidden>
++          <dl><dt>Волна</dt><dd></dd><dt>Время</dt><dd></dd><dt>Убийства</dt><dd></dd><dt>Эссенция</dt><dd></dd>
++          <dt>Оружие</dt><dd></dd><dt>Мутации</dt><dd></dd><dt>Причина</dt><dd></dd><dt>Лучший удар</dt><dd></dd><dt>Сид</dt><dd></dd></dl>
++          <div class="run-row"><button type="button" data-again>Ещё забег</button><button type="button" data-sandbox>Песочница</button></div>
++        </section>`;
++      document.body.append(dialog);
++      const one = selector => dialog.querySelector(selector);
++      const all = selector => dialog.querySelectorAll(selector);
++      this.title = one('#run-title');
++      this.bank = one('[data-bank]');
++      this.panels = all('[data-panel]');
++      this.modes = all('[data-mode]');
++      this.weapons = all('[data-weapons] button');
++      this.arenas = all('[data-arenas] button');
++      this.shop = all('[data-shop] button');
++      this.choices = all('[data-offers] button');
++      this.stats = all('[data-panel="result"] dd');
++      for (const button of this.modes) button.addEventListener('click', () => scene.menu(button.dataset.mode));
++      this.weapons.forEach((button, i) => button.addEventListener('click', () => {
++        if (!scene.unlocked(WEAPONS[i])) scene.buy(WEAPONS[i]);
++        else { scene.startRun(WEAPONS[i]); scene.feel.audio.unlock(); }
++      }));
++      this.arenas.forEach((button, i) => button.addEventListener('click', () => scene.selectArena(ARENAS[i])));
++      this.shop.forEach((button, i) => button.addEventListener('click', () => scene.buy(SHOP[i])));
++      this.choices.forEach((button, i) => button.addEventListener('click', () => scene.choose(scene.offers[i])));
++      one('[data-again]').addEventListener('click', () => scene.menu(scene.mode, true));
++      one('[data-sandbox]').addEventListener('click', () => scene.menu('sandbox', true));
++      dialog.addEventListener('cancel', event => event.preventDefault());
++    }
++
++    portraitLayout(screen) {
++      const room = document.createElement('div');
++      const touch = document.createElement('div');
++      room.className = 'run-portrait';
++      touch.className = 'run-touch-row';
++      room.hidden = true;
++      room.append(touch);
++      document.body.prepend(room);
++      const nodes = [screen, $('move-stick'), $('touch-dash'), $('touch-skill'), $('touch-heavy'), $('aim-stick')];
++      const anchors = nodes.map(node => {
++        const anchor = document.createComment('arena layout');
++        node.before(anchor);
++        return anchor;
++      });
++      const narrow = matchMedia('(orientation: portrait)');
++      const fit = () => {
++        this.scene.controls.clear();
++        document.documentElement.classList.toggle('run-portrait-on', narrow.matches);
++        room.hidden = !narrow.matches;
++        if (narrow.matches) {
++          room.prepend(screen);
++          for (let i = 1; i < nodes.length; i++) touch.append(nodes[i]);
++        } else nodes.forEach((node, i) => anchors[i].after(node));
++        this.scene.scale.getParentBounds();
++        this.scene.scale.refresh();
++      };
++      narrow.addEventListener('change', fit);
++      if (narrow.matches) fit();
++    }
++
++    open(panel, title) {
++      setText(this.title, title);
++      for (const section of this.panels) section.hidden = section.dataset.panel !== panel;
++      if (!this.dialog.open) this.dialog.showModal();
++      else this.dialog.querySelector('[data-panel]:not([hidden]) button:not(:disabled)')?.focus();
++    }
++
++    close() {
++      if (!this.dialog.open) return;
++      this.dialog.close();
++      $('screen').focus({ preventScroll: true });
++    }
++
++    card(button, item, info, owned, active = false) {
++      button.disabled = !owned && this.scene.save.essence < item.price;
++      setText(button.firstElementChild, owned ? item.name : `Открыть: ${item.name} · ${item.price}`);
++      setText(button.lastElementChild, info);
++      if (active) button.setAttribute('aria-pressed', String(this.scene.arena === item));
++    }
++
++    menu() {
++      const { scene } = this;
++      setText(this.bank, `Сид ${seedCode(scene.seed)} · Банк: ${scene.save.essence} эсс.${scene.mode === 'sandbox' ? ' · без выплат в банк' : ''}`);
++      for (const button of this.modes) button.setAttribute('aria-pressed', String(button.dataset.mode === scene.mode));
++      this.weapons.forEach((button, i) => this.card(button, WEAPONS[i], WEAPONS[i].info, scene.unlocked(WEAPONS[i])));
++      this.arenas.forEach((button, i) => this.card(button, ARENAS[i], '', scene.unlocked(ARENAS[i]), true));
++      this.shop.forEach((button, i) => {
++        const item = SHOP[i], owned = scene.unlocked(item);
++        this.card(button, item, owned ? `Открыта · ${item.info}` : item.info, owned);
++        button.disabled ||= owned;
++      });
++      this.open('menu', MODES[scene.mode]);
++    }
++
++    choice() {
++      const { scene } = this;
++      this.choices.forEach((button, i) => {
++        const item = scene.offers[i];
++        this.card(button, item, scene.mods & MOD[item.id] ? 'Уже активна · сохранить набор' : item.info, true);
++      });
++      this.open('choice', `Волна ${scene.wave} пройдена`);
++    }
++
++    result(win) {
++      const { scene } = this;
++      const mutations = MUTATIONS.filter(item => scene.mods & MOD[item.id]).map(item => item.name).join(', ');
++      const values = [scene.wave, clock(scene.now), scene.kills, scene.earned, scene.player.weapon.name,
++        mutations || '—', win ? 'Босс повержен' : scene.cause || '—', format(scene.best), seedCode(scene.seed)];
++      this.stats.forEach((node, i) => setText(node, values[i]));
++      this.open('result', win ? 'Забег пройден' : 'Забег окончен');
++    }
++
+     render(time, objects) {
+       const { ui, scene } = this;
+-      const { player, runner, dummy } = scene;
+-      setText(ui.health, player.hp);
+-      ui['health-fill'].style.transform = `scaleX(${player.hp / 100})`;
+-      const count = String(player.comboDisplay);
+-      if (ui.combo.dataset.count !== count) {
+-        ui.combo.dataset.count = count;
+-        ui.combo.setAttribute('aria-label', `Комбо: ${count} из 3`);
+-      }
+-      if (this.damage !== dummy.total) {
+-        this.damage = dummy.total;
+-        setText(ui['total-damage'], format(this.damage));
++      const { player } = scene;
++      if (time - this.lastHud >= 90) {
++        this.lastHud = time;
++        const hp = Math.ceil(player.hp);
++        const charge = player.charge;
++        const count = String(player.comboDisplay);
++        const cd = Math.max(0, Math.ceil((player.skillReadyAt - scene.now) / 1000));
++        setText(ui.seed, seedCode(scene.seed));
++        setText(ui.health, hp);
++        ui['health-fill'].style.transform = `scaleX(${player.hp / player.maxHp})`;
++        if (ui.combo.dataset.count !== count) {
++          ui.combo.dataset.count = count;
++          ui.combo.setAttribute('aria-label', `Комбо: ${count} из 3`);
++        }
++        setText(ui['dash-status'], charge >= 1 ? 'ГОТОВ' : 'КД');
++        ui['dash-fill'].style.transform = `scaleX(${charge})`;
++        setText(this.hud[0], `HP ${hp}/${player.maxHp}`);
++        setText(this.hud[1], `Волна ${scene.wave || '—'}${scene.mode === 'sandbox' ? '' : '/10'}`);
++        setText(this.hud[2], clock(scene.now));
++        setText(this.hud[3], `Эсс. ${scene.earned}`);
++        setText(this.hud[4], `Серия ${scene.series}`);
++        setText(this.hud[5], cd ? `Толчок ${cd} с` : 'E · Толчок');
+       }
+-      setText(ui['dash-status'], player.charge >= 1 ? 'ГОТОВ' : 'КД');
+-      ui['dash-fill'].style.transform = `scaleX(${player.charge})`;
+-      setText(ui['runner-state'], STATES[runner.phase]);
+-      if (ui['runner-state'].parentElement.dataset.phase !== runner.phase) ui['runner-state'].parentElement.dataset.phase = runner.phase;
+       if (ui.tuning.hidden) return;
+       setText(ui.frozen, Math.round(scene.feel.frozenMs));
+       setText(ui.objects, objects);
+@@ -136,5 +340,5 @@
+     }
+   }
+ 
+-  Object.assign(ArenaLab, { Debug, loadTuning });
++  Object.assign(ArenaLab, { Debug, loadSave, writeSave });
+ })();
+diff --git a/arena/src/main.js b/arena/src/main.js
+--- a/arena/src/main.js
++++ b/arena/src/main.js
+@@ -1,15 +1,125 @@
+ 'use strict';
+ 
+ (() => {
+-  const { $, WIDTH, HEIGHT, Boot, Arena, seedValue } = ArenaLab;
+-  const landscape = matchMedia('(orientation: landscape)');
++  const { $, WIDTH, HEIGHT, STEP, FLOOR, Boot, Arena, WEAPONS, seedValue, seedCode } = ArenaLab;
+   const bench = document.querySelector('.bench');
+-  ArenaLab.seed = seedValue(new URLSearchParams(location.search).get('seed'));
++  const params = new URLSearchParams(location.search);
++  ArenaLab.fixedSeed = Boolean(params.get('seed'));
++  ArenaLab.bot = params.get('bot') === '1';
++  ArenaLab.seed = seedValue(params.get('seed') || (ArenaLab.bot ? 'BOT1' : null));
+ 
++  class Bot {
++    constructor(scene) {
++      this.scene = scene;
++      this.base = scene.seed;
++      this.runs = this.waves = this.wins = this.timeouts = this.frames = 0;
++      this.drops = 0;
++      this.deaths = {};
++      this.input = {};
++    }
++
++    start() {
++      this.scene.seed = (this.base + this.runs * 7919) % 36 ** 4;
++      this.scene.startRun(WEAPONS[this.runs % WEAPONS.length]);
++    }
++
++    settle() {
++      const { scene } = this;
++      if (scene.phase === 'choice') {
++        let pick = scene.offers[0];
++        for (const option of scene.offers) if (option.id === 'vampire' || option.id === 'reflect' && pick.id !== 'vampire') pick = option;
++        scene.choose(pick);
++      } else if (scene.phase === 'result' || scene.now > 180000) {
++        this.runs++;
++        this.waves += scene.wave;
++        if (scene.phase !== 'result') this.timeouts++;
++        else if (scene.won) this.wins++;
++        else this.deaths[scene.cause] = (this.deaths[scene.cause] || 0) + 1;
++        if (this.runs < 30) this.start();
++        else {
++          this.done = true;
++          const report = ArenaLab.botReport = { runs: this.runs, seed: seedCode(this.base), averageWave: +(this.waves / this.runs).toFixed(2),
++            deaths: Object.entries(this.deaths).sort((a, b) => b[1] - a[1]).slice(0, 3), wins: this.wins, timeouts: this.timeouts,
++            fps: this.fps, longFrames: this.drops, sampledFrames: this.frames, viewport: innerWidth, canvasWidth: this.canvasWidth };
++          console.table(report.deaths.map(([cause, count]) => ({ 'Причина': cause, 'Смертей': count })));
++          console.info('arena.bot', JSON.stringify(report));
++        }
++      }
++    }
++
++    update(time) {
++      const { scene } = this;
++      if (this.done) return;
++      if (scene.suspended) { this.first = this.last = undefined; this.frames = this.drops = 0; return; }
++      this.settle();
++      if (this.done) return;
++      // Measure real displayed frames before accelerating the same fixed-step simulation.
++      if (!this.fast) {
++        if (scene.frame) scene.runSteps(time, scene.frame.world);
++        const stamp = performance.now();
++        const { canvas } = scene.game;
++        if (this.first == null) {
++          this.first = stamp;
++          this.startedVisible = canvas.clientWidth > 0 && canvas.clientHeight > 0;
++        }
++        if (this.last != null) {
++          this.frames++;
++          if (stamp - this.last > 22) this.drops++;
++        }
++        this.last = stamp;
++        if (this.frames >= 180) {
++          this.canvasWidth = canvas.clientWidth;
++          this.fps = this.startedVisible && this.canvasWidth && canvas.clientHeight ?
++            +(this.frames * 1000 / (stamp - this.first)).toFixed(1) : null;
++          this.fast = true;
++        }
++        return;
++      }
++      const deadline = performance.now() + 8;
++      for (let i = 0; i < 360 && !this.done; i++) {
++        if (i % 12 === 0 && performance.now() > deadline) break;
++        scene.frame = scene.feel.advance(STEP, false, false, STEP);
++        scene.runSteps(time, scene.frame.world);
++        this.settle();
++      }
++    }
++
++    act() {
++      const { scene } = this;
++      const { player: p, targets } = scene;
++      let best = null, nearest = Infinity, crowded = 0;
++      for (const e of targets) if (!e.dead) {
++        const d = (e.x - p.x) ** 2 + (e.y - p.y) ** 2;
++        if (d < nearest) { nearest = d; best = e; }
++        if (d <= 100 ** 2) crowded++;
++      }
++      if (!best) { p.movement(0, 0); return; }
++      const distance = Math.sqrt(nearest) || 1, x = (best.x - p.x) / distance, y = (best.y - p.y) / distance;
++      const bow = p.weapon === WEAPONS[2];
++      p.lastAim = Math.atan2(y, x);
++      const radial = distance > (bow ? 218 : 81) ? 1 : distance < (bow ? 147 : 50) ? -.9 : .1;
++      const orbit = this.runs % 2 ? -.48 : .48;
++      const wallX = p.x < FLOOR.x + 38 ? .9 : p.x > FLOOR.x + FLOOR.width - 38 ? -.9 : 0;
++      const wallY = p.y < FLOOR.y + 38 ? .9 : p.y > FLOOR.y + FLOOR.height - 38 ? -.9 : 0;
++      p.movement(x * radial - y * orbit + wallX, y * radial + x * orbit + wallY);
++      if (p.charge >= 1 && (best.phase === 'charge' && distance < 92 || crowded >= 3 && distance < 65)) {
++        const dx = Math.cos(best.angle), dy = Math.sin(best.angle);
++        p.movement(-dy + wallX, dx + wallY);
++        p.dodge();
++      }
++      if (!p.dash && !p.attack) {
++        if (crowded >= 2) p.skill();
++        if (distance < (bow ? 400 : 107)) p.strike(p.lastAim, best.kind === 'shield', false, this.input);
++      }
++    }
++  }
++
++  ArenaLab.Bot = Bot;
++
+   function refresh() {
+-    bench.hidden = !landscape.matches;
+-    $('rotation').hidden = !bench.hidden;
+-    ArenaLab.suspended = bench.hidden || document.hidden;
++    bench.hidden = false;
++    $('rotation').hidden = true;
++    ArenaLab.suspended = document.hidden;
+     if (!ArenaLab.game && !ArenaLab.suspended) {
+       ArenaLab.game = new Phaser.Game({
+         type: Phaser.CANVAS,
+@@ -31,7 +141,6 @@
+     }
+   }
+ 
+-  landscape.addEventListener('change', refresh);
+   document.addEventListener('visibilitychange', refresh);
+   refresh();
+ })();

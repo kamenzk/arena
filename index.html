@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111513">
+  <title>Арена / Полигон удара</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./vendor/phaser.min.js"></script>
+  <script defer src="./src/core.js"></script>
+  <script defer src="./src/frames.js"></script>
+  <script defer src="./src/missions.js"></script>
+  <script defer src="./src/feel.js"></script>
+  <script defer src="./src/player.js"></script>
+  <script defer src="./src/enemies.js"></script>
+  <script defer src="./src/debug.js"></script>
+  <script defer src="./src/scenes.js"></script>
+  <script defer src="./src/main.js"></script>
+</head>
+<body>
+  <main class="bench" aria-label="Арена — полигон удара">
+    <header class="mast">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><i></i></span>
+        <div><p class="eyebrow">ПОЛИГОН / ЭТАП 01</p><h1>АРЕНА<span>.</span></h1></div>
+      </div>
+      <div class="dock">
+        <div class="seed" title="Можно задать в адресе: ?seed=AB12"><span>СИД</span><strong id="seed">····</strong></div>
+      </div>
+    </header>
+
+    <div class="stage-slot">
+      <section class="field" aria-label="Боевое поле">
+        <div id="screen" tabindex="0" aria-label="Управление ареной: WASD или стрелки, мышь, Shift, пробел, Q и E">
+          <div id="run-hud" class="run-hud">
+            <div id="hud-top">
+              <div class="hud-bar">
+                <div class="hud-vitals">
+                  <div class="hud-id"><strong id="hud-rank"></strong><span id="hud-frame"></span></div>
+                  <div id="hud-hp" class="hud-hp" role="meter" aria-label="Здоровье" aria-valuenow="100"><i></i><i></i></div>
+                  <div id="hud-dash" class="hud-dash" role="meter" aria-label="Рывок" aria-valuenow="100" title="Рывок · Пробел">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 7 5 5-5 5m8-10 5 5-5 5"/></svg><i></i>
+                  </div>
+                </div>
+                <div class="hud-wave"><span><span id="hud-objective">Волна</span> <strong id="hud-wave">1 / 10</strong></span><time id="hud-time">00:00</time></div>
+                <div class="hud-right">
+                  <div class="hud-currencies">
+                    <span title="Обломки"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 18 5-10 5 10zm10-4 3-9 5 9z"/></svg><span class="hud-currency-name">Обломки</span><b id="hud-shards">0</b></span>
+                    <span title="Ядра"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 5v8l-8 5-8-5V8z"/><circle cx="12" cy="12" r="3"/></svg><span class="hud-currency-name">Ядра</span><b id="hud-cores">0</b></span>
+                    <span title="Эссенция"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3c2 4 6 7 6 12a6 6 0 1 1-12 0c0-5 4-8 6-12z"/></svg><span class="hud-currency-name">Эссенция</span><b id="hud-essence">0</b></span>
+                  </div>
+                  <div class="hud-tools">
+                    <button id="hud-pause" type="button" aria-label="Пауза" title="Пауза · Esc"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14m8-14v14"/></svg></button>
+                    <button id="hud-settings" type="button" aria-label="Настройки" title="Настройки"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4"/></svg></button>
+                    <button id="sound-toggle" type="button" aria-label="Звук" title="Звук" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z"/><path class="hud-sound-on" d="M16 9a4 4 0 0 1 0 6m2-9a8 8 0 0 1 0 12"/><path class="hud-sound-off" d="m16 9 5 6m0-6-5 6"/></svg></button>
+                  </div>
+                </div>
+              </div>
+              <div id="hud-xp" role="meter" aria-label="Опыт до следующего ранга" aria-valuenow="0"><i></i></div>
+            </div>
+            <div id="hud-abilities" class="hud-abilities" role="group" aria-label="Способности"></div>
+          </div>
+        </div>
+        <div class="brackets" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+        <div id="paused" class="pause-marker" hidden>ПАУЗА</div>
+        <div class="touch" aria-label="Сенсорное управление">
+          <div id="move-stick" class="stick move-stick" aria-label="Стик движения"><i></i><span>ХОД</span></div>
+          <div id="aim-stick" class="stick aim-stick" aria-label="Стик направления удара"><i></i><span>УДАР</span></div>
+          <button id="touch-dash" type="button" class="touch-action touch-dash" aria-label="Рывок"><b aria-hidden="true">»</b><span>РЫВОК</span></button>
+          <button id="touch-heavy" type="button" class="touch-action touch-heavy" aria-label="Тяжёлый удар"><b aria-hidden="true">◆</b><span>ТЯЖ.</span></button>
+        </div>
+        <section id="tuning" class="tuning" aria-labelledby="tuning-title" hidden>
+          <div class="tuning-head"><div><p class="eyebrow">ОТЛАДКА / В РЕАЛЬНОМ ВРЕМЕНИ</p><h2 id="tuning-title">Настройка боя</h2></div><button id="tuning-close" type="button" aria-label="Закрыть настройку">×</button></div>
+          <div id="sliders"></div>
+          <label class="hitboxes"><input id="hitboxes" type="checkbox"> Показать хитбоксы</label>
+          <div class="tuning-actions"><button id="pause" type="button" aria-pressed="false">Пауза</button><button id="step" type="button" disabled>Кадр +1</button><button type="button" data-reset>Сброс боя</button></div>
+          <div class="telemetry">
+            <span>FPS <strong id="fps">—</strong></span>
+            <span title="Объекты сцены и живые частицы">Объекты <strong id="objects">—</strong></span>
+            <span title="Реальное время последнего хитстопа">Заморожено <strong id="frozen">0</strong> мс</span>
+          </div>
+        </section>
+      </section>
+    </div>
+
+    <footer class="controls">
+      <div class="keys" aria-label="Клавиатура и мышь">
+        <span><kbd>WASD</kbd><kbd>↑↓←→</kbd> Движение</span>
+        <span><kbd>ЛКМ</kbd> Удар</span>
+        <span><kbd>ПКМ</kbd><kbd>Shift</kbd> Тяжёлый</span>
+        <span><kbd>Пробел</kbd> Рывок</span>
+      </div>
+      <div class="touch-note">Левый стик — движение · Правый стик — удар</div>
+      <button type="button" class="reset" data-reset><span aria-hidden="true">↺</span> Сброс боя</button>
+    </footer>
+  </main>
+
+  <div id="hud-toast" role="status"></div>
+  <section id="rotation" class="rotation" aria-label="Ориентация экрана" hidden>
+    <div class="phone-mark" aria-hidden="true"><i></i><b>↻</b></div>
+    <p class="eyebrow">АРЕНА / ПОЛИГОН</p>
+    <h2>Поверни телефон</h2>
+    <p>Для боя нужен альбомный режим.</p>
+  </section>
+  <noscript>Включи JavaScript, чтобы запустить арену.</noscript>
+</body>
+</html>
